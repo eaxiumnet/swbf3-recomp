@@ -5,3 +5,6 @@
 804C5184=on   # WPADControlLed: return WPAD_ERR_NONE (WPAD's control blocks never start)
 804C3854=on   # WPADSetClearDeviceCallback: return no previous callback (no WUD)
 804CF6A8=on   # KPADSetSensorHeight: nothing to do without a sensor bar
+80468248=on   # inputHW_PollControllers: wrapped to time the PC motion pulses
+8046AEE4=on   # inputHW_MotionQueryA: rolls and sword slices from PC actions
+8046AF8C=on   # inputHW_MotionQueryB: dodge / barrel rolls from PC actions

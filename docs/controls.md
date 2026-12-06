@@ -38,26 +38,34 @@ unless a condition is given:
 ## Keyboard and mouse
 
 Close to the PC game's own layout (`swbf3-revival/dumps/input/pc_bindings.tsv`:
-Space jump, Shift sprint, X crouch, E use/reload, Ctrl zoom, Tab misc menu).
+Space jump, Shift sprint, X crouch, E use/reload, Ctrl zoom, Tab scoreboard / misc menu).
 
 | PC | Wii | Does |
 |---|---|---|
 | Mouse (over the picture) | pointer | aim; push to the edge to turn |
 | W A S D | Nunchuk stick | move |
 | Left Alt (held) | stick at half travel | walk |
+
 | Left mouse, Backspace | B | fire; back in menus |
 | Right mouse | C | secondary fire / grenade |
 | Space, Left Shift, Enter | A | jump / sprint (hold) / select in menus |
 | Left Ctrl, middle mouse | Z | zoom, lock target |
-| X, C | Minus | crouch |
-| E, R, Down arrow | D-pad down | reload, use, leave vehicle |
+| X | Minus | crouch |
+| E, Down arrow | D-pad down | reload, use, leave vehicle |
 | F, Up arrow | D-pad up | melee, lightsaber, bail |
 | 1, Right arrow | D-pad right | swap weapon |
 | 2, Left arrow | D-pad left | swap secondary |
 | Q | 1 | awareness |
-| M | 2 | squad menu, switch seats |
-| P, Tab | Plus | pause menu |
-| V, mouse back button | shake | Remote shake (unverified in game) |
+| Tab, M | 2 | scoreboard / squad menu (`miscMenu`), switch seats |
+| P | Plus | pause menu (Esc is wiiboot's own pause box) |
+| V, mouse back button | shake | Remote shake: saber-lock waggle (`gForce`); unverified in game |
+| R + W/A/S/D | Nunchuk roll | dodge roll that way (hold the direction); in flight barrel roll (A/D) or U-turn (W/S) |
+| G | Nunchuk throw | throw a carried item (`throwSecondary`) |
+| Z / C (held) | twist left / right | Remote + Nunchuk twisted a quarter turn: flight banking (`vehicleSteerLR`), zoom level, saber yaw |
+| left mouse + fast mouse swing | Remote slice | sword slice in the swing's direction (`lSlice` ...) and `anySwipe` |
+
+Diagonals are normalised (W+D moves as fast as W: 0.71 on each axis; a pad's
+stick is clamped to length 1 too): the backlog's W9.
 
 Fixed by wiiboot: **Esc** opens wiiboot's own pause box, **F11** or
 **Alt+Enter** toggles fullscreen (borderless, at the desktop's resolution),
@@ -86,7 +94,9 @@ the swbf3 layer plays it as the Remote + Nunchuk:
 | B | B | back in menus (also fires) |
 | X | D-pad down | reload, use, leave vehicle |
 | Y | D-pad up | melee, lightsaber |
-| D-pad | D-pad | weapon swaps, menus |
+| D-pad | D-pad | weapon swaps, menus; left/right also twist (flight banking) |
+| B + left stick | Nunchuk roll | dodge roll / barrel roll / U-turn that way (B alone: Remote B) |
+| RT + fast right-stick flick | Remote slice | sword slice |
 | Start | Plus | pause |
 | Back / View | 2 | squad menu, switch seats |
 | Guide | 1 | awareness |
@@ -97,12 +107,33 @@ pointer; then the mouse has it again. Rumble goes to the pad
 mapping off. Not yet tried with a real pad on the test PC (none attached):
 the mapping is from the code, not from play.
 
-## Not mapped yet
+## Motion as PC actions
 
-Motion: the Remote's and Nunchuk's tilt (`tiltZ`, `nunTiltZ`: flight roll,
-fixed-gun zoom level, lightsaber yaw), swipes (`lSlice` ...: lightsaber
-attacks; `B` still swings), rolls (`lRoll` ...: dodge rolls, flight
-manoeuvres) and the Nunchuk throw (`throw`: throwing a carried item). Flying
-vehicles steer left/right by tilt on the Wii, so they are hard to fly for
-now. A later step can drive these from keys (wiikit has `Raise` / tilt and
-shake) or from the right stick.
+The game reads motion through its own detector (`inputHW_UpdateMotion`,
+8046A8EC). Its results reach the controls as digital inputs that
+`data/bf/templates/controls.res` names `motion(...)` and the DOL numbers in
+its table at 8069AFE8 (`IN_MOTION_*` -> byte 0x48 + n of the controller
+state). The swbf3 layer answers the detector's two queries from PC actions
+instead of faking accelerations (overrides, switchable in
+`config/overrides.txt`):
+
+| Guest function | Answers | From |
+|---|---|---|
+| `inputHW_MotionQueryA` 8046AEE4, Remote id 0..3, 4 | slices `LSLICE`, `RSLICE`, `USLICE`, `DSLICE`; `anySwipe` (R1) | pointer swung fast with B held |
+| `inputHW_MotionQueryA`, Nunchuk id 3 | `THROW` (and `DOWN`) | G |
+| `inputHW_MotionQueryB` 8046AF8C, Nunchuk v 0..3 | `LEFT_ROLL`, `RIGHT_ROLL`, `UP_ROLL`, `DOWN_ROLL` | R + direction, pad B + stick |
+| (KPAD) horizon, accelerations | `TILTZ`, `TILTZ1` (twist, about +-0.5 at a quarter turn) | Z / C, pad D-pad left/right |
+
+A pulse holds for six polls (about 100 ms), as long as a real flick reads
+(`SWBF3_PULSE_HOLD=N` changes it). Checked in a match: a dodge roll happens
+with the stick held and the roll state given (no roll with the stick
+centred, as with a real Nunchuk); the twist reaches `TILTZ`/`TILTZ1`
+(+0.49 / -0.49). Not checked in play: slices (need a saber hero), the throw
+(needs a carried item), flight (banking direction: if it is reversed, swap
+Twist Left/Right in `config/keys.txt`). Not mapped: the Nunchuk's LEFT /
+RIGHT / UP flicks (saber spins, drop item).
+
+Test switches: `SWBF3_PULSE="T:Q:ID;..."` answers query Q (0 Remote
+gesture, 1 Nunchuk gesture, 3 Nunchuk roll; 8 twist, 9 stick held) at T
+seconds; `SWBF3_INPUTLOG=1` lists the device's inputs with their bindings
+and logs the tilts.
