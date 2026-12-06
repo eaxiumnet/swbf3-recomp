@@ -35,6 +35,20 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
     * **Front-face winding is set by an unexplained rule.** Triangles and quads need
       counter-clockwise front faces, strips and fans clockwise. This was found by flipping each
       class on the title screen's Star Destroyer and planet. Find the cause before D3D12.
+* **Match checks** (`tools/match.sh`, 170 s, the smoke script's inputs). Committed master freezes
+  in about half of these menu walks, with the FIFO filled behind a breakpoint; the fix is in
+  progress on master. These runs therefore used a local, uncommitted switch,
+  `SWBF3_NO_FIFO_OVERFLOW=1`, that never raises the CPU FIFO's overflow interrupt, applied the
+  same way to every build. Instant Play picks the map at random.
+  * master build (unsplit GL): Dathomir match, about 39 fps at the end.
+  * split GL: Hoth match, 50-56 fps; same programs, about the same draws per frame.
+  * Vulkan: a Hoth match (Interdictor hangar) with the HUD, 35-44 fps, renderer 3.9 ms a frame
+    against GL's 1.6 ms. The scenes differ, so the fps are not comparable yet.
+  * Twice, Vulkan drew Mustafar (Heroes vs Villains). One load stalled. In the other, the guest
+    read address 0 in `setup_file_mgr::vf11`, which is game code; there were no EFB peeks. GL has
+    not drawn Mustafar yet, so whether this depends on the renderer is [?].
+  * Vulkan does not match GL in one place: a step on the title planet's horizon, near the screen
+    centre [?].
 * **R2 (Vulkan only):**
   * `--scale N` (integer render scale, as GL).
   * `--msaa N`: a multisampled EFB, resolved before every EFB copy and read-back. The depth copy
