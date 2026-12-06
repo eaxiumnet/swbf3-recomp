@@ -17,3 +17,7 @@ MIXInit                      # A1: its table is sized for the voice count
 8042653C                     # A2: the sound streams' manager init (reads the slot count from the category table)
 8042681C                     # A2: the sound streams' slot allocator (reserve, copies cap)
 8042CA64                     # A2: a sound stream's path (which streams may be refused)
+8046AEE4   # inputHW_MotionQueryA: gestures from PC actions (src/swbf3_layer.cpp)
+80468248   # inputHW_PollControllers: wraps the poll for those
+8046AF8C   # inputHW_MotionQueryB: Nunchuk rolls from PC actions
+803AAE2C   # inputButtonPressed: SWBF3_INPUTLOG
