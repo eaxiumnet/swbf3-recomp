@@ -1,0 +1,29 @@
+# SWBF3 recomp: keyboard + mouse as the Wii Remote + Nunchuk (wiiboot --keys).
+# Derived from the game's playerInputMapper_consoleWii rules; see docs/controls.md.
+# Keys by SDL's names. Fixed by wiiboot: Esc (pause box), F11 / Alt+Enter (fullscreen), F12 (GX trace).
+# The mouse over the picture is the Remote's pointer: aim; at the edges the view turns.
+A     = Space, Left Shift, Return, Keypad Enter
+B     = Mouse Left, Backspace
+C     = Mouse Right
+Z     = Left Ctrl, Mouse Middle
+Minus = X, C
+Plus  = P, Tab
+1     = Q
+2     = M
+Up    = F, Up
+Down  = E, R, Down
+Left  = 2, Left
+Right = 1, Right
+Shake = V, Mouse X1
+Stick Up    = W
+Stick Down  = S
+Stick Left  = A
+Stick Right = D
+Walk        = Left Alt
+
+[Classic Controller]
+# No keys here: a gamepad (seen as a Classic Controller) is played as the
+# Remote + Nunchuk by the swbf3 layer, and only the pad may feed it.
+Input        = Pad
+Face Buttons = Label
+Dead Zone    = 0.15

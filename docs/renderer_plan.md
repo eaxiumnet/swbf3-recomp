@@ -38,11 +38,11 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
       Destroyer and planet, and a match's characters (`match_vkw`), draw correctly. Quads and fans
       were not checked apart from those scenes. An earlier commit used a per-topology rule; this
       replaces it.
-* **Match checks** (`tools/match.sh`, 170 s, the smoke script's inputs). Committed master freezes
-  in about half of these menu walks, with the FIFO filled behind a breakpoint; the fix is in
-  progress on master. These runs therefore used a local, uncommitted switch,
-  `SWBF3_NO_FIFO_OVERFLOW=1`, that never raises the CPU FIFO's overflow interrupt, applied the
-  same way to every build. Instant Play picks the map at random.
+* **Match checks** (`tools/match.sh`, 170 s, the smoke script's inputs). The runs below
+  predate master's B12 fix and used an equivalent local switch, applied the same way to every
+  build. Since the merge of master, the committed fix is used: `gx_set_fifo_overflow(false)` in
+  `swbf3_layer.cpp`, which `SWBF3_FIFO_OVERFLOW=1` turns back on. Instant Play picks the map at
+  random.
   * All three reached a match with the HUD. Their numbers are **not comparable**, because the maps
     differ:
 

@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <cmath>
 
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang;
@@ -29,6 +30,16 @@ void gp_watch() {
         char ipc[128];
         ios_report(ipc, sizeof ipc);
         rt_log("gpwatch: pi cause %08X mask %08X %s", ppc_mmio_read(0xCC003000, 4), ppc_mmio_read(0xCC003004, 4), ipc);
+        // the OS's threads (__OSActiveThreadQueue at 800000DC; OSThread: state 2C8,
+        // suspend 2CC, priority 2D0, saved PC (srr0) 198, linkActive 2FC)
+        std::string th;
+        for (uint32_t t = ld32(0x800000DC), n = 0; t && n < 32; t = ld32(t + 0x2FC), ++n) {
+            std::snprintf(buf, sizeof buf, " %08X:st%u sus%d pri%d pc%08X", t, ld16(t + 0x2C8), (int32_t)ld32(t + 0x2CC),
+                          (int32_t)ld32(t + 0x2D0), ld32(t + 0x198));
+            th += buf;
+        }
+        rt_log("gpwatch: threads%s; current %08X; GX thread %08X, overflows %u, suspended %u", th.c_str(), ld32(0x800000E4),
+               ld32(0x80AAF46C), ld32(0x80AAF45C), ld32(0x80AAF468));
         rt_log("gpwatch: last rd %08X wraps %u cp rd %04X%04X wr %04X%04X%s", ld32(b + 0x24D0), ld32(b + 0x24D4),
                ppc_mmio_read(0xCC00003A, 2), ppc_mmio_read(0xCC000038, 2), ppc_mmio_read(0xCC000036, 2),
                ppc_mmio_read(0xCC000034, 2), s.c_str());
@@ -68,8 +79,53 @@ void script_main(std::string s) {
     }
 }
 
+// A gamepad (wiikit sees one as a Classic Controller on channel 1) played as
+// the Remote + Nunchuk the game wants; docs/controls.md has the table. The
+// right stick places the pointer (centre = aim ahead, edge = turn), but only
+// while the pad is in use, so that the mouse keeps the pointer otherwise.
+void pad_main() {
+    enum : uint32_t { CL_UP = 0x0001, CL_LEFT = 0x0002, CL_ZR = 0x0004, CL_X = 0x0008, CL_A = 0x0010, CL_Y = 0x0020,
+                      CL_B = 0x0040, CL_ZL = 0x0080, CL_R = 0x0200, CL_PLUS = 0x0400, CL_HOME = 0x0800,
+                      CL_MINUS = 0x1000, CL_L = 0x2000, CL_DOWN = 0x4000, CL_RIGHT = 0x8000 };
+    static const struct { uint32_t cl, wii; } map[] = {
+        {CL_A, 0x0800},     // A: jump, sprint (held), select
+        {CL_B, 0x0400},     // B: Remote B (fire; back in menus)
+        {CL_ZR, 0x0400},    // RT: fire
+        {CL_ZL, 0x2000},    // LT: Z (zoom, lock target)
+        {CL_R, 0x4000},     // RB: C (secondary fire, free look)
+        {CL_L, 0x1000},     // LB: Minus (crouch)
+        {CL_X, 0x0004},     // X: D-pad down (reload, use, exit vehicle)
+        {CL_Y, 0x0008},     // Y: D-pad up (melee, lightsaber, bail)
+        {CL_UP, 0x0008}, {CL_DOWN, 0x0004}, {CL_LEFT, 0x0001}, {CL_RIGHT, 0x0002},
+        {CL_PLUS, 0x0010},  // Start: Plus (pause)
+        {CL_MINUS, 0x0100}, // Back: 2 (squad menu, switch seats)
+        {CL_HOME, 0x0200},  // Guide: 1 (awareness)
+    };
+    auto last_input = std::chrono::steady_clock::now() - std::chrono::hours(1);
+    bool was = false;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        ClassicState c = video_classic(0);
+        uint32_t b = 0;
+        for (auto& m : map) if (c.buttons & m.cl) b |= m.wii;
+        bool active = c.connected && (b || std::hypot(c.lx, c.ly) > 0 || std::hypot(c.rx, c.ry) > 0);
+        auto now = std::chrono::steady_clock::now();
+        if (active) last_input = now;
+        bool use = c.connected && now - last_input < std::chrono::seconds(3);
+        if (use) {
+            video_inject(b, true, c.rx * 0.98f, -c.ry * 0.98f);   // pointer y grows downwards
+            video_inject_stick(c.lx, c.ly);
+        } else if (was) {
+            video_inject(0, false, 0, 0);
+            video_inject_stick(0, 0);
+        }
+        was = use;
+    }
+}
+
 void install() {
     if (const char* s = std::getenv("SWBF3_SCRIPT")) std::thread(script_main, std::string(s)).detach();
+    else if (!std::getenv("SWBF3_NO_PAD")) std::thread(pad_main).detach();
     if (std::getenv("SWBF3_GPWATCH")) {
         std::thread(gp_watch).detach();
         o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {
@@ -108,6 +164,12 @@ void install() {
     // interrupt check before the game marked its own request pending. With
     // 2 ms (still faster than the console's drive): 26 of 26 boots.
     ios_set_reply_latency(2000);
+    // B12: entering a menu (Arcade) the engine sometimes writes a whole FIFO
+    // lap (496 KiB) past its breakpoint; the CP's overflow interrupt then
+    // suspends the GX thread, and the breakpoint, moved only by the retrace
+    // callback once a frame is complete, never moves: a freeze (with the
+    // audio silent) in about half the menu walks. Held on the host instead.
+    if (!std::getenv("SWBF3_FIFO_OVERFLOW")) gx_set_fifo_overflow(false);
     // KPADRead's body strides its samples by 0x84 (mulli r5, r30, 0x84 at
     // 804D1958): the Aug 2007 KPAD's KPADStatus.
     wpad_set_kpad_status_size(0x84);
@@ -116,9 +178,11 @@ void install() {
     if (!std::getenv("SWBF3_NO_NUNCHUK")) wpad_set_nunchuk(true);
     // WPAD below the hooked API never starts: these would touch its
     // control blocks (WPADControlLed) or WUD (the clear-device callback).
-    ppc_hook("WPADControlLed", [](PPCContext& c) { c.r[3] = 0; });        // WPAD_ERR_NONE
-    ppc_hook("WPADSetClearDeviceCallback", [](PPCContext& c) { c.r[3] = 0; });   // no previous callback
-    ppc_hook("KPADSetSensorHeight", [](PPCContext&) {});
+    // Overrides by guest address (rt_override; switches in config/overrides.txt
+    // or wiiboot --override ADDR=off). Each names the guest symbol it replaces.
+    rt_override(0x804C5184, "WPADControlLed", [](PPCContext& c) { c.r[3] = 0; });   // WPAD_ERR_NONE
+    rt_override(0x804C3854, "WPADSetClearDeviceCallback", [](PPCContext& c) { c.r[3] = 0; });   // no previous callback
+    rt_override(0x804CF6A8, "KPADSetSensorHeight", [](PPCContext&) {});
 }
 RtGameLayer layer("swbf3", install);
 }  // namespace

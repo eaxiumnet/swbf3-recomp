@@ -684,10 +684,17 @@ void video_inject(uint32_t buttons, bool pointer, float x, float y) {
     inject_x = x;
     inject_y = y;
 }
+float inject_sx = 0, inject_sy = 0;
+void video_inject_stick(float sx, float sy) {
+    std::lock_guard<std::mutex> lk(pad_mx);
+    inject_sx = sx;
+    inject_sy = sy;
+}
 PadState video_pad() {
     std::lock_guard<std::mutex> lk(pad_mx);
     PadState s = pad;
     s.buttons |= inject_buttons;
+    if (std::hypot(inject_sx, inject_sy) > std::hypot(s.sx, s.sy)) { s.sx = inject_sx; s.sy = inject_sy; }
     if (inject_pointer) { s.pointer = true; s.x = inject_x; s.y = inject_y; }
     return s;
 }
