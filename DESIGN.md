@@ -4,6 +4,17 @@ Target: Star Wars Battlefront III, Wii, build r2.91120a, `main.dol`
 (sha256 `3fe0536012da6cc0a3e6da240e1790edff4e5e05e4eb04fa883f0914fd6c9b5e`,
 7,585,792 bytes, entry `800060A4`). Date: 2026-12-06.
 
+## 000. Status update: dev preview (2026-12-06, night)
+
+* Playable by hand: `tools/run.bat -Data <DATA>` builds and starts it from a
+  fresh clone (README "Try it"); keyboard + mouse and an SDL3 pad mapped to
+  the Remote + Nunchuk from the game's own Wii input rules
+  (`docs/controls.md`).
+* B12 fixed: a GX FIFO overflow deadlock entering the Arcade menu (about
+  half the menu walks froze, which also silenced the audio). Audio now
+  plays through menus and the match. `tools/smoke.sh` catches both.
+* Details and the open list: `docs/bringup_log.md`, "B12" and "Dev preview".
+
 ## 00. Status update: M2 and M3 reached (2026-12-06, evening)
 
 * Boot: 31 of 31 boots reach the title (B8, a lost async completion, fixed

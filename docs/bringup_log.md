@@ -186,7 +186,8 @@ list itself and confirm the online/LAN entries are refused or hidden.
 The match load takes about 60-70 s from YES to the faction screen. Not
 measured against the console. Seen once in the match:
 `gx: the FIFO filled up behind a breakpoint (507936 bytes held): the writer waits`
-and `gx: texture outside memory at 0`; neither stopped the game.
+and `gx: texture outside memory at 0`. The first one did stop the game in
+other runs: B12 below.
 
 ## B9: the frontend's `dgeom.war` is missing from the shipped disc too
 
@@ -213,3 +214,66 @@ fonts; 5 of 5 boots to the title with them.
 
 31 of 31 boots reach the title (26 after the B8 fix, 5 with the fonts),
 each in 4-8 s.
+
+## B12: a freeze (and silent audio) entering the Arcade menu
+
+Found by the audio listen-check: in about half the menu walks the mix went
+to zero for good around the Arcade menu (all AX voices stopped), and the
+match that followed was silent. The game had in fact frozen: the window
+still presented, but the game's frames stopped (1,100 frames in 50 s). Every
+such run logged `gx: the FIFO filled up behind a breakpoint`, no good run
+did. With the guest's threads and GX state logged (`SWBF3_GPWATCH=1` now
+prints them): the CPU had written a whole FIFO lap (496 KiB of 512) past
+the GP's breakpoint, the CP's overflow interrupt fired, the SDK's handler
+suspended `__GXCurrentThread` (the engine's thread), and nothing ran after
+(current thread 0). The engine moves its breakpoint only in its retrace
+callback (`hwRetraceCallback`, via 803F0FB4 -> GXEnableBreakPt) once the
+next frame is complete, and that frame was the one the suspended thread
+was still writing: a deadlock.
+
+Fix (layer + wiikit patch): `gx_set_fifo_overflow(false)`: the overflow
+interrupt is not raised for this game, so the writer is never suspended;
+what the GP has not read is held on the host as before (wiikit keeps a copy
+of each held burst, so the CPU writing over the ring does not lose it).
+`SWBF3_FIFO_OVERFLOW=1` restores the console's behaviour. After it: no
+freeze in 9 menu walks (6 to the Instant Action dialog, 3 full matches). Open question: why
+the engine gets a lap ahead here at all (on the console its GP would have
+drained earlier; a hint that the breakpoint/token timing still differs).
+
+## Dev preview (playable build)
+
+* `tools/run.bat` / `tools/run.ps1`: one command from a fresh clone (README
+  "Try it"): patch, SDL3 and symbols (pinned), recompile, build, run folder,
+  fonts, then wiiboot windowed with `config/keys.txt`.
+* Controls: `docs/controls.md` (keyboard + mouse from `config/keys.txt`, an
+  SDL3 pad played as Remote + Nunchuk by the layer, derived from the game's
+  `playerInputMapper_consoleWii` rules). `video_inject_stick` added to the
+  wiikit patch for the pad's left stick.
+* Audio (`WIIKIT_AUDIODUMP`, `tools/wavstats.py`): before B12's fix, sound
+  only at the title (13 of 171 s). After: 150 of 162 s with sound through a
+  whole menu walk and match, RMS around -21 dBFS, peak -0.1 dBFS, no
+  clipped samples; the silent seconds are the boot and the level load.
+  Music and in-match sound present; not listened to by ear.
+* `pak/wii/snd_shared.pak` and `snd_english.pak` are not found (not on the
+  PC-era tree); the game loads its loose `sound_wi_v6/*.dsp` files instead,
+  and plays.
+* Window: resizable (picture keeps its shape, bars at the sides), `F11` /
+  `Alt+Enter` / `--fullscreen` borderless at the desktop size (2560x1440
+  here). Title and menus 60 fps windowed, resized and fullscreen. In the
+  match (Instant Action, `WIIKIT_PERF=1`): median 51 fps, dips to about 20
+  in heavy scenes; the game thread's own time dominates (recompiled at -O1).
+* Override table (engine plan prerequisite 1): `rt_override(addr, what, fn,
+  on)` in the wiikit patch, switches in `config/overrides.txt` and
+  `wiiboot --override ADDR=on|off`; hook files take addresses too. The
+  layer's three WPAD/KPAD stubs moved onto it (log: `override 804CF6A8
+  KPADSetSensorHeight: off` when switched off).
+* `tools/smoke.sh [secs]`: boot -> Instant Action -> match by
+  `SWBF3_SCRIPT`; passes on the title, the match start (the engine's second
+  `[FRAMERATE] Averages have been reset`), >= 25 fps of game frames (a
+  freeze fails it) and a non-silent mix. Needs the profile "A" in the NAND.
+
+Not working / not done: motion controls (tilt, swipes, rolls, throw:
+flight steering and lightsaber slices; see controls.md), a real pad not
+tried (none on the test PC), the "[ART] No lights setup" overlay, odd
+planet models in the Instant Action list, 60-70 s level loads, the network
+menus (no network).

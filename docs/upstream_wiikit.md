@@ -53,3 +53,41 @@ a watchdog.
 
 **Tested.** SWBF3 with 2,000 us: 26 of 26 boots reach the title (before: 6 of
 16 with audio on/off mixed). Default behaviour unchanged for other ports.
+
+## 5. gx: a port may turn off the CP FIFO overflow interrupt (`gx_set_fifo_overflow`)
+
+**Problem.** SWBF3's engine moves its FIFO breakpoint only from its retrace
+callback, once the next frame is complete. Entering one menu it sometimes
+writes a whole FIFO lap past the breakpoint; the overflow interrupt then
+suspends the GX thread, which is the thread that would complete the frame:
+a deadlock (the window still presents, the game's frames and audio stop).
+
+**Change.** `gx_set_fifo_overflow(bool)` (default true, unchanged). With it
+off, `cp_overflow()` is never true: the writer is not suspended and the
+held bursts (already copies on the host) keep growing until the breakpoint
+moves. Also more state in the one-time "FIFO filled up" log line
+(watermarks, breakpoint, pointers, CP control).
+
+**Tested.** SWBF3: the freeze, seen in about half the menu walks, gone in
+all walks since (see the port's bringup log, B12).
+
+## 6. video: `video_inject_stick(sx, sy)`, the Nunchuk stick for scripted / mapped input
+
+**Problem.** `video_inject` carries buttons and the pointer but not the
+Nunchuk's stick, so a port cannot map a gamepad (seen as a Classic
+Controller) onto a Remote + Nunchuk game.
+
+**Change.** A stick value that wins over the keys' while it is the larger.
+
+## 7. Overrides by guest address (`rt_override`, `--overrides FILE`, `--override ADDR=on|off`)
+
+**Problem.** `ppc_hook` replaces a function by name, with no switch: a port
+that rewrites game functions natively cannot A/B them against the
+recompiled originals, and unnamed functions cannot get a slot.
+
+**Change.** Hook files also take a guest address (8 hex digits) for a
+function without a name. `rt_override(addr, what, fn, on)` registers a
+native replacement by address and returns the original;
+`rt_game_install` installs the enabled ones after the layers and logs each
+(`override 804CF6A8 KPADSetSensorHeight: off`). Switches come from
+`--overrides FILE` (`ADDR=on|off` lines) and `--override` (later wins).

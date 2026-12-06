@@ -1,3 +1,37 @@
+diff --git a/recomp/__main__.py b/recomp/__main__.py
+index db1b158..5642c93 100644
+--- a/recomp/__main__.py
++++ b/recomp/__main__.py
+@@ -128,13 +128,16 @@ HOOKS_HEAD = """// Replaceable functions. Each has a slot the runtime can fill (
+ def hook_names(img, files, log=print):
+     """({addr: name} of hookable functions, [(name, addr)] of data symbols).
+ 
+-    A hook file lists one function name per line; `@name` asks for a data
++    A hook file lists one function name per line, or a guest address (8 hex
++    digits, for a function without a name); `@name` asks for a data
+     symbol's address instead; `#` starts a comment. Names the executable
+     lacks are reported and skipped."""
+-    by_name = {}
++    by_name, by_addr = {}, {}
+     for s in img.symbols:
+         if s.name and s.name not in by_name:
+             by_name[s.name] = s
++        if s.name:
++            by_addr.setdefault(s.addr, s.name)
+     hooks, syms = {}, []
+     for path in files:
+         with open(path, encoding="utf-8") as f:
+@@ -142,6 +145,10 @@ def hook_names(img, files, log=print):
+                 name = line.split("#")[0].strip()
+                 if not name:
+                     continue
++                if len(name) == 8 and all(ch in "0123456789abcdefABCDEF" for ch in name):
++                    a = int(name, 16)
++                    hooks[a] = by_addr.get(a, f"sub_{a:08X}")
++                    continue
+                 data = name.startswith("@")
+                 name = name.lstrip("@")
+                 s = by_name.get(name)
 diff --git a/runtime/boot.cpp b/runtime/boot.cpp
 index 3941f3b..4301c35 100644
 --- a/runtime/boot.cpp
@@ -32,18 +66,75 @@ index 3941f3b..4301c35 100644
      st32(0x80003154, 0xDEADBEEF);
      st32(0x80003158, 0x0000FF16);                  // DDR vendor
 diff --git a/runtime/core.cpp b/runtime/core.cpp
-index d0baebf..3ace49f 100644
+index d0baebf..3ee42ef 100644
 --- a/runtime/core.cpp
 +++ b/runtime/core.cpp
-@@ -1,6 +1,7 @@
+@@ -1,8 +1,10 @@
  // wiikit runtime — the part every build shares: guest memory pointer, the
  // address -> function dispatch, hooks, the address space above 0xC0000000,
  // symbol names and crash reports.
 +#include "mem.h"
  #include "rt.h"
  #include <algorithm>
++#include <cctype>
  #include <chrono>
-@@ -234,9 +235,9 @@ void rt_log(const char* fmt, ...) {
+ #include <cstdlib>
+ #include <cstring>
+@@ -86,11 +88,53 @@ std::vector<Layer>& layers() { static std::vector<Layer> v; return v; }   // fil
+ 
+ RtGameLayer::RtGameLayer(const char* name, void (*install)()) { layers().push_back({name, install}); }
+ 
++struct Override { uint32_t addr; std::string what; PPCFunc fn; bool on; };
++std::vector<Override>& overrides() { static std::vector<Override> v; return v; }
++std::map<uint32_t, bool>& override_switch() { static std::map<uint32_t, bool> m; return m; }
++
+ void rt_game_install() {
+     for (const Layer& l : layers()) {
+         rt_log("wiiboot: game layer %s", l.name);
+         l.install();
+     }
++    for (const Override& o : overrides()) {
++        auto it = override_switch().find(o.addr);
++        bool on = it == override_switch().end() ? o.on : it->second;
++        for (const PPCHook* h = g_ppc_hooks; h->name; ++h)
++            if (h->addr == o.addr) *h->slot = on ? o.fn : nullptr;
++        rt_log("override %08X %s: %s", o.addr, o.what.c_str(), on ? "on" : "off");
++    }
++}
++
++PPCFunc rt_override(uint32_t addr, const char* what, PPCFunc fn, bool on) {
++    for (const PPCHook* h = g_ppc_hooks; h->name; ++h)
++        if (h->addr == addr) {
++            overrides().push_back({addr, what, fn, on});
++            return h->orig;
++        }
++    rt_log("override %08X %s: no hook slot (add the address to a hook file and recompile)", addr, what);
++    return nullptr;
++}
++
++void rt_override_config(const std::string& spec) {
++    std::string s = spec.substr(0, spec.find('#'));
++    s.erase(std::remove_if(s.begin(), s.end(), [](char ch) { return std::isspace((unsigned char)ch) != 0; }), s.end());
++    if (s.empty()) return;
++    size_t eq = s.find('=');
++    std::string v = eq == std::string::npos ? "" : s.substr(eq + 1);
++    char* end = nullptr;
++    unsigned long a = std::strtoul(s.substr(0, eq).c_str(), &end, 16);
++    if (eq == std::string::npos || *end || (v != "on" && v != "off"))
++        rt_log("override: '%s' is not ADDR=on|off", spec.c_str());
++    else
++        override_switch()[(uint32_t)a] = v == "on";
++}
++
++bool rt_override_config_file(const char* path) {
++    std::ifstream f(path);
++    if (!f) return false;
++    for (std::string line; std::getline(f, line);) rt_override_config(line);
++    return true;
+ }
+ 
+ uint32_t ppc_symbol(const char* name) {
+@@ -234,9 +278,9 @@ void rt_log(const char* fmt, ...) {
  void rt_backtrace(const PPCContext& c, FILE* out, int max) {
      std::fprintf(out, "  lr  %08X  %s\n", c.lr, rt_name(c.lr).c_str());
      uint32_t sp = c.r[1];
@@ -97,7 +188,7 @@ index 356b1e4..5ae4cf2 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..225ff52 100644
+index f3b4379..5a56904 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
 @@ -21,6 +21,7 @@
@@ -108,7 +199,17 @@ index f3b4379..225ff52 100644
  #include "rt.h"
  #include <atomic>
  #include <chrono>
-@@ -109,7 +110,7 @@ void warn_once(const char* what, uint32_t v) {
+@@ -96,7 +97,8 @@ bool bp_reached() { return bp_enabled() && gp_rptr() == bp_addr(); }
+ uint32_t held_bytes() { return (uint32_t)held.size() * 32; }
+ uint32_t cp_hiwater() { return (uint32_t)(cp_reg16[0x15] & 0x3FFF) << 16 | cp_reg16[0x14]; }
+ uint32_t cp_lowater() { return (uint32_t)(cp_reg16[0x17] & 0x3FFF) << 16 | cp_reg16[0x16]; }
+-bool cp_overflow() { return cp_hiwater() && held_bytes() > cp_hiwater(); }
++bool g_fifo_overflow = true;
++bool cp_overflow() { return g_fifo_overflow && cp_hiwater() && held_bytes() > cp_hiwater(); }
+ bool cp_underflow() { return held_bytes() < cp_lowater(); }
+ 
+ uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+@@ -109,7 +111,7 @@ void warn_once(const char* what, uint32_t v) {
  
  // guest physical range [a, a + n) is in MEM1 or MEM2
  bool mem_ok(uint32_t a, size_t n) {
@@ -117,6 +218,20 @@ index f3b4379..225ff52 100644
  }
  
  // ---- the record ------------------------------------------------------------------------------
+@@ -794,7 +796,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+     held.push_back(h);
+     if (cp_overflow()) {
+         static bool told = false;
+-        if (!told) { told = true; rt_log("gx: the FIFO filled up behind a breakpoint (%u bytes held): the writer waits", held_bytes()); }
++        if (!told) { told = true; rt_log("gx: the FIFO filled up behind a breakpoint (%u bytes held): the writer waits; hi %X lo %X bp %08X first held %08X wptr %08X base %08X end %08X cpctrl %X", held_bytes(), cp_hiwater(), cp_lowater(), bp_addr(), held.front().addr, pi_wptr, pi_base, pi_end, cp_reg16[1]); }
+     }
+     if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
+ }
+@@ -874,3 +876,4 @@ void gx_report() {
+            (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
+            (unsigned long long)st.readbacks);
+ }
++void gx_set_fifo_overflow(bool on) { g_fifo_overflow = on; }
 diff --git a/runtime/ios.cpp b/runtime/ios.cpp
 index d01a105..00f8539 100644
 --- a/runtime/ios.cpp
@@ -189,23 +304,44 @@ index c544428..e2e8d05 100644
  // Returns the entry point, or 0 on failure.
  uint32_t mem_load_dol(const char* path);
 diff --git a/runtime/rt.h b/runtime/rt.h
-index daf73d5..5fcf5ca 100644
+index daf73d5..1ed1437 100644
 --- a/runtime/rt.h
 +++ b/runtime/rt.h
-@@ -88,6 +88,8 @@ std::chrono::steady_clock::time_point hw_tick();   // timed device events; retur
+@@ -26,6 +26,17 @@ void rt_backtrace(const PPCContext& c, FILE* out, int max = 24);
+ // the game starts. Its hooks come from the recompiler's --hooks file.
+ struct RtGameLayer { RtGameLayer(const char* name, void (*install)()); };
+ void rt_game_install();
++// Overrides: a native function in place of a recompiled one, by guest
++// address, each switchable for A/B tests. The address needs a hook slot
++// (a hook file's name or address, read at recompile time). A port registers
++// them (usually in its layer's install); `ADDR=on|off` lines from
++// --overrides FILE and --override ADDR=on|off (later wins) decide, else
++// `on`. rt_game_install installs the enabled ones after the layers, and
++// logs each. Returns the recompiled original (callable from the override),
++// or nullptr if the address has no slot.
++PPCFunc rt_override(uint32_t addr, const char* what, PPCFunc fn, bool on = true);
++void rt_override_config(const std::string& spec);   // "ADDR=on|off"; a file's lines, '#' comments
++bool rt_override_config_file(const char* path);
+ 
+ // ---- rso.cpp ----------------------------------------------------------------------------
+ // RSO modules: the run-time address of a loaded module's code -> the virtual
+@@ -88,6 +99,11 @@ std::chrono::steady_clock::time_point hw_tick();   // timed device events; retur
  extern bool g_mmio_log;                            // log every first access to a register
  
  // ---- the Wii Remote (wpad.cpp) -------------------------------------------------------
++// false: the CPU FIFO never raises its overflow interrupt (the writer is not
++// suspended); what the GP has not read is held on the host meanwhile
++void gx_set_fifo_overflow(bool on);
 +void ios_set_reply_latency(long us);                // IPC replies no sooner than this (default 50)
 +void ios_report(char* out, size_t n);               // the IPC's state in one line
  void wpad_install();                               // WPAD/KPAD hooks
  // KPADStatus's size in the game's SDK (KPADRead fills whole samples): 0xF0
  // by default; the SDKs of 2006-07 have 0x84. The fields up to 0x5F agree.
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..930ff62 100644
+index 8fa3ddb..0dba51b 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
-@@ -1680,9 +1680,24 @@ void video_take_mouse_motion(float& dx, float& dy) {
+@@ -1680,9 +1680,31 @@ void video_take_mouse_motion(float& dx, float& dy) {
      motion_x = motion_y = 0;
  }
  
@@ -221,27 +357,61 @@ index 8fa3ddb..930ff62 100644
 +    inject_x = x;
 +    inject_y = y;
 +}
++float inject_sx = 0, inject_sy = 0;
++void video_inject_stick(float sx, float sy) {
++    std::lock_guard<std::mutex> lk(pad_mx);
++    inject_sx = sx;
++    inject_sy = sy;
++}
  PadState video_pad() {
      std::lock_guard<std::mutex> lk(pad_mx);
 -    return pad;
 +    PadState s = pad;
 +    s.buttons |= inject_buttons;
++    if (std::hypot(inject_sx, inject_sy) > std::hypot(s.sx, s.sy)) { s.sx = inject_sx; s.sy = inject_sy; }
 +    if (inject_pointer) { s.pointer = true; s.x = inject_x; s.y = inject_y; }
 +    return s;
  }
  ClassicState video_classic(int chan) {
      std::lock_guard<std::mutex> lk(pad_mx);
 diff --git a/runtime/video.h b/runtime/video.h
-index 3853216..ee3b699 100644
+index 3853216..239f2ea 100644
 --- a/runtime/video.h
 +++ b/runtime/video.h
-@@ -91,6 +91,9 @@ void video_configure(const VideoOptions& o);
+@@ -91,6 +91,12 @@ void video_configure(const VideoOptions& o);
  // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).
  struct PadState { uint32_t buttons = 0; float x = 0, y = 0; bool pointer = false, shake = false; int tilt = 0; float sx = 0, sy = 0; };
  PadState video_pad();
 +// Scripted input over the host's: buttons OR'd in; with pointer, the pointer at
 +// x, y (PadState's units). video_inject(0, false, 0, 0) ends it.
 +void video_inject(uint32_t buttons, bool pointer, float x, float y);
++// The Nunchuk's stick over the keys' while either is off centre (a port's pad
++// mapping); video_inject_stick(0, 0) ends it.
++void video_inject_stick(float sx, float sy);
  // A Classic Controller on each of the four channels (for a game that plays
  // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
  // DualSense, Switch Pro...) are Classic Controllers, on channels in the
+diff --git a/runtime/wiiboot.cpp b/runtime/wiiboot.cpp
+index 245344a..efb3c82 100644
+--- a/runtime/wiiboot.cpp
++++ b/runtime/wiiboot.cpp
+@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
+                              "                            [--no-video] [--no-audio] [--scale N] [--frames-ahead N] "
+                              "[--dump DIR] [--dump-every N] [--quit-after SECONDS]\n"
+                              "                            [--aspect 16:9|4:3] [--language en|fr|es|de|it|nl|ja] "
+-                             "[--fullscreen] [--window WxH] [--keys FILE]\n"
++                             "[--fullscreen] [--window WxH] [--keys FILE] [--overrides FILE] [--override ADDR=on|off]\n"
+                              "                            [--input auto|pad|keyboard]\n");
+         return 2;
+     }
+@@ -83,6 +83,10 @@ int main(int argc, char** argv) {
+             ++i;
+         } else if (!std::strcmp(argv[i], "--fullscreen")) vo.fullscreen = true;
+         else if (!std::strcmp(argv[i], "--keys") && i + 1 < argc) vo.keys = argv[++i];
++        else if (!std::strcmp(argv[i], "--override") && i + 1 < argc) rt_override_config(argv[++i]);
++        else if (!std::strcmp(argv[i], "--overrides") && i + 1 < argc) {
++            if (!rt_override_config_file(argv[++i])) { std::fprintf(stderr, "wiiboot: cannot read %s\n", argv[i]); return 2; }
++        }
+         else if (!std::strcmp(argv[i], "--shader-list") && i + 1 < argc) vo.shader_lists.push_back(argv[++i]);
+         else if (!std::strcmp(argv[i], "--input") && i + 1 < argc) {
+             std::string m = argv[++i];

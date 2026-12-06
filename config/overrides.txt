@@ -1,0 +1,7 @@
+# Native overrides of recompiled functions, by guest address: ADDR=on|off.
+# An override not listed here takes its default (on). wiiboot --override
+# ADDR=on|off on the command line wins over this file. The address needs a
+# hook slot: list it (name or address) in config/swbf3-hooks.txt.
+804C5184=on   # WPADControlLed: return WPAD_ERR_NONE (WPAD's control blocks never start)
+804C3854=on   # WPADSetClearDeviceCallback: return no previous callback (no WUD)
+804CF6A8=on   # KPADSetSensorHeight: nothing to do without a sensor bar

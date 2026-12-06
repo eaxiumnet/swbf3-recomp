@@ -12,3 +12,5 @@ gen/
 *.pak.*
 __pycache__/
 deps/
+# the play folder tools/run.ps1 makes (copies of your disc system files, NAND saves)
+run/
