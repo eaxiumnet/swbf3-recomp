@@ -2,6 +2,8 @@
 // Linked into wiiboot; what only this game needs goes here. Hooked names are
 // listed in config/swbf3-hooks.txt (the recompiler gives each a slot).
 #include "rt.h"
+#include "video.h"
+#include <cstring>
 #include <cstdlib>
 #include <string>
 #include <thread>
@@ -33,7 +35,41 @@ void gp_watch() {
     }
 }
 
+// SWBF3_SCRIPT="T:BUTTONS[@X,Y][:HOLD];...": at T seconds after start, hold
+// BUTTONS (A+B, PLUS, UP...; "-" for none) for HOLD seconds (default 0.2),
+// with the pointer at X, Y (-1..1) if given. For unattended menu walks.
+void script_main(std::string s) {
+    static const struct { const char* n; uint32_t b; } names[] = {
+        {"LEFT", 0x0001}, {"RIGHT", 0x0002}, {"DOWN", 0x0004}, {"UP", 0x0008}, {"PLUS", 0x0010},
+        {"2", 0x0100}, {"1", 0x0200}, {"B", 0x0400}, {"A", 0x0800}, {"MINUS", 0x1000},
+        {"Z", 0x2000}, {"C", 0x4000}, {"HOME", 0x8000}};
+    auto t0 = std::chrono::steady_clock::now();
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t end = s.find(';', pos);
+        std::string step = s.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        pos = end == std::string::npos ? s.size() : end + 1;
+        double at = 0, hold = 0.2;
+        char btn[64] = {};
+        float x = 0, y = 0;
+        bool ptr = false;
+        if (std::sscanf(step.c_str(), "%lf:%63[^:@]", &at, btn) < 2) { rt_log("script: bad step '%s'", step.c_str()); continue; }
+        if (const char* a = std::strchr(step.c_str(), '@')) ptr = std::sscanf(a + 1, "%f,%f", &x, &y) == 2;
+        const char* h = std::strrchr(step.c_str(), ':');
+        if (h && h != std::strchr(step.c_str(), ':')) hold = std::atof(h + 1);
+        uint32_t b = 0;
+        for (char* tok = std::strtok(btn, "+"); tok; tok = std::strtok(nullptr, "+"))
+            for (auto& n : names) if (!std::strcmp(tok, n.n)) b |= n.b;
+        std::this_thread::sleep_until(t0 + std::chrono::duration<double>(at));
+        rt_log("script: %.1f s: buttons %04X%s", at, b, ptr ? " + pointer" : "");
+        video_inject(b, ptr, x, y);
+        std::this_thread::sleep_for(std::chrono::duration<double>(hold));
+        video_inject(0, ptr, x, y);
+    }
+}
+
 void install() {
+    if (const char* s = std::getenv("SWBF3_SCRIPT")) std::thread(script_main, std::string(s)).detach();
     if (std::getenv("SWBF3_GPWATCH")) {
         std::thread(gp_watch).detach();
         o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {

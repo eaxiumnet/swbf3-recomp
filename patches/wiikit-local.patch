@@ -201,3 +201,47 @@ index daf73d5..5fcf5ca 100644
  void wpad_install();                               // WPAD/KPAD hooks
  // KPADStatus's size in the game's SDK (KPADRead fills whole samples): 0xF0
  // by default; the SDKs of 2006-07 have 0x84. The fields up to 0x5F agree.
+diff --git a/runtime/video.cpp b/runtime/video.cpp
+index 8fa3ddb..930ff62 100644
+--- a/runtime/video.cpp
++++ b/runtime/video.cpp
+@@ -1680,9 +1680,24 @@ void video_take_mouse_motion(float& dx, float& dy) {
+     motion_x = motion_y = 0;
+ }
+ 
++// A port's scripted input (tests, demos): buttons OR'd in, and the pointer
++// placed, over the host's own input until cleared
++uint32_t inject_buttons = 0;
++bool inject_pointer = false;
++float inject_x = 0, inject_y = 0;
++void video_inject(uint32_t buttons, bool pointer, float x, float y) {
++    std::lock_guard<std::mutex> lk(pad_mx);
++    inject_buttons = buttons;
++    inject_pointer = pointer;
++    inject_x = x;
++    inject_y = y;
++}
+ PadState video_pad() {
+     std::lock_guard<std::mutex> lk(pad_mx);
+-    return pad;
++    PadState s = pad;
++    s.buttons |= inject_buttons;
++    if (inject_pointer) { s.pointer = true; s.x = inject_x; s.y = inject_y; }
++    return s;
+ }
+ ClassicState video_classic(int chan) {
+     std::lock_guard<std::mutex> lk(pad_mx);
+diff --git a/runtime/video.h b/runtime/video.h
+index 3853216..ee3b699 100644
+--- a/runtime/video.h
++++ b/runtime/video.h
+@@ -91,6 +91,9 @@ void video_configure(const VideoOptions& o);
+ // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).
+ struct PadState { uint32_t buttons = 0; float x = 0, y = 0; bool pointer = false, shake = false; int tilt = 0; float sx = 0, sy = 0; };
+ PadState video_pad();
++// Scripted input over the host's: buttons OR'd in; with pointer, the pointer at
++// x, y (PadState's units). video_inject(0, false, 0, 0) ends it.
++void video_inject(uint32_t buttons, bool pointer, float x, float y);
+ // A Classic Controller on each of the four channels (for a game that plays
+ // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
+ // DualSense, Switch Pro...) are Classic Controllers, on channels in the
