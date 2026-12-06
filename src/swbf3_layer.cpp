@@ -9,6 +9,12 @@
 #include <thread>
 #include <chrono>
 #include <cmath>
+#include <functional>
+#include <map>
+#ifdef _WIN32
+#include <windows.h>
+#include <tlhelp32.h>
+#endif
 
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang;
@@ -44,6 +50,43 @@ void gp_watch() {
                ppc_mmio_read(0xCC00003A, 2), ppc_mmio_read(0xCC000038, 2), ppc_mmio_read(0xCC000036, 2),
                ppc_mmio_read(0xCC000034, 2), s.c_str());
     }
+}
+
+// SWBF3_STATS=1: once a second, "stats: t=S cpu=MS threads=TID:MS,..." with
+// the CPU time each host thread of this process used in that second (the top
+// four): the busiest is the game's guest thread, the main thread the
+// renderer. tools/autotest reads it with the "perf:" lines (WIIKIT_PERF=1).
+// stdout goes unbuffered so that the game's own prints keep their timing.
+void stats_main() {
+#ifdef _WIN32
+    auto q = [](FILETIME f) { return ((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime) / 10000; };
+    std::map<DWORD, uint64_t> last;
+    auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        std::map<DWORD, uint64_t> now;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 e{sizeof e};
+        for (bool ok = snap != INVALID_HANDLE_VALUE && Thread32First(snap, &e); ok; ok = Thread32Next(snap, &e)) {
+            if (e.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, e.th32ThreadID)) {
+                FILETIME c, x, k, u;
+                if (GetThreadTimes(h, &c, &x, &k, &u)) now[e.th32ThreadID] = q(k) + q(u);
+                CloseHandle(h);
+            }
+        }
+        if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+        std::multimap<uint64_t, DWORD, std::greater<>> top;
+        uint64_t sum = 0;
+        for (auto& [id, t] : now) { uint64_t d = t - last[id]; sum += d; top.insert({d, id}); }
+        last = now;
+        std::string s;
+        int n = 0;
+        for (auto& [d, id] : top) { if (n++ == 4) break; s += (n > 1 ? "," : "") + std::to_string(id) + ":" + std::to_string(d); }
+        rt_log("stats: t=%.0f cpu=%llu threads=%s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+               (unsigned long long)sum, s.c_str());
+    }
+#endif
 }
 
 // SWBF3_SCRIPT="T:BUTTONS[@X,Y][:HOLD];...": at T seconds after start, hold
@@ -123,7 +166,16 @@ void pad_main() {
     }
 }
 
+#ifdef SWBF3_PGO_GEN
+extern "C" void __gcov_dump(void);
+#endif
+
 void install() {
+#ifdef SWBF3_PGO_GEN      // the runtime leaves with _Exit, so write the profile by hand (see CMakeLists SWBF3_PGO)
+    if (const char* s = std::getenv("SWBF3_PGO_DUMP"))
+        std::thread([d = std::atof(s)] { std::this_thread::sleep_for(std::chrono::duration<double>(d)); __gcov_dump(); rt_log("pgo: profile written"); }).detach();
+#endif
+    if (std::getenv("SWBF3_STATS")) { std::setvbuf(stdout, nullptr, _IONBF, 0); std::thread(stats_main).detach(); }
     if (const char* s = std::getenv("SWBF3_SCRIPT")) std::thread(script_main, std::string(s)).detach();
     else if (!std::getenv("SWBF3_NO_PAD")) std::thread(pad_main).detach();
     if (std::getenv("SWBF3_GPWATCH")) {
