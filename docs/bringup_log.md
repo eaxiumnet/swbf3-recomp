@@ -175,7 +175,13 @@ in git):
 | Instant Play | `31:Z;34:DOWN;35:A` | "start a match with these options? Star Destroyer, Conquest, Galactic Civil War, planet only" -> YES |
 | **Match** | wait, then `110:A` (auto-assign) and A at 116/122/128 | the level loads (Havok shape and LOD art warnings, as the game prints them), SELECT FACTION at about 100 s, then **in the match**: troopers running on the ground map, the HUD's score panel, "Respawn in 3 seconds" |
 
-Multiplayer and its network entries were not opened yet (next).
+Multiplayer: `21:DOWN;22:DOWN;23:DOWN;24:A;28:A` opens its first entry,
+SPLIT SCREEN (controller 1 joined with profile "A", "Press A to join" for a
+second). The online/LAN entries were not inspected item by item; the game
+prints `Could not find string with enum STR_NET_LAN` at the title in every
+boot (a missing string for the LAN entry), and the SDK's network start-up
+fails cleanly (`/dev/net/kd/*` absent). Next: screenshot the Multiplayer
+list itself and confirm the online/LAN entries are refused or hidden.
 
 The match load takes about 60-70 s from YES to the faction screen. Not
 measured against the console. Seen once in the match:
