@@ -6,7 +6,8 @@
   tools\run.ps1 -Data D:\SWBF3\DATA
   -Data is YOUR game's extracted disc folder (it holds sys\main.dol, files\,
   disc\, ticket.bin, tmd.bin, cert.bin). It is only read, never written.
-  First run: applies patches\wiikit-local.patch, downloads SDL3 and the symbol
+  First run: applies patches\wiikit-local.patch, clones the Vulkan renderer's
+  sources (NVRHI, glslang, Vulkan-Headers, pinned), downloads SDL3 and the symbol
   table (pinned, sha256-checked) into deps\, recompiles main.dol into build\,
   builds wiiboot, makes the run folder (default .\run) with Dolphin's free
   fonts and DSP coefficients. Later runs just start the game.
