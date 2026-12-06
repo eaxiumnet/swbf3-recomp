@@ -15,7 +15,7 @@
 #include <cstdio>
 
 namespace {
-PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel;
+PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result;
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
 
 
@@ -36,6 +36,7 @@ void botprobe_label(uint32_t state) {
     uint32_t c = ld32(state + 0xB4);
     if (c) g_bots[c] = {state, t};
     if (t - g_rec_last < 1.0) return;
+    if (g_rec_t0 < 0 && g_bots.size() < 10) return;   // record from the match start: the first 10 bots with labels
     g_rec_last = t;
     static FILE* f = std::fopen(path, "w");
     if (!f) return;
@@ -49,6 +50,7 @@ void botprobe_label(uint32_t state) {
             float p[3];
             for (int i = 0; i < 3; ++i) { uint32_t w = ld32(tr + 0xF0 + 4 * i); std::memcpy(&p[i], &w, 4); }
             std::string label = guest_str(it->second.state + 0x74);
+            for (char& ch : label) if (ch == ',' || ch < 32 || ch > 126) ch = ';';   // keep the CSV one row per line
             int fire = label.find("Fire") != std::string::npos || label.find("Shoot") != std::string::npos;
             std::fprintf(f, "S,%.1f,%u,-1,-1,0,%.1f,%.1f,%.1f,-1,%u,%s,-1,-1,-1,0,%d\n", t - g_rec_t0, it->first, p[0], p[1], p[2],
                          ld32(it->second.state), label.c_str(), fire);
@@ -258,6 +260,16 @@ void install() {
     o_setlabel = rt_override(0x8000772C, "CBFAIPilotState::NeedsToLand (AI SetLabel)", [](PPCContext& c) {
         botprobe_label(c.r[3]);
         o_setlabel(c);
+    });
+
+    // docs/fixes.md W15 gc_one_move_each. 800889BC is the Galactic Conquest battle-result handler
+    // (the symbol table calls it soundReallyStopAll). r3 = the GC manager, r4 = the winning team.
+    // It ends by storing the next turn's player at this+0x17C: the winner, so a winner moves again.
+    // Battlefront II alternated turns: the next player is the side that did not just move.
+    o_gc_result = rt_override(0x800889BC, "GC battle-result handler", [](PPCContext& c) {
+        uint32_t mgr = c.r[3], moved = ld32(mgr + 0x17C);
+        o_gc_result(c);
+        if (moved < 2) st32(mgr + 0x17C, 1 - moved);
     });
 }
 RtGameLayer layer("swbf3", install);

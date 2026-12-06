@@ -86,9 +86,27 @@ These percentages are far below the old recorder's native figures (54-64 % movin
 build's bots move less or the probe undercounts: not resolved. Next: read the target and health
 from the soldier's state stack, and skip until the match starts.
 
-## Not done from the 0.4.3 backlog (W1-W17)
+## 0.4.3 backlog (W-items), state on this branch
 
-No W item is implemented. The coordinator's later spec file was derived from the other port's EXE,
-which this lane may not use, so none of it was read beyond its first page and none was used.
-W1 (grenade-light leak) was looked at from the DOL only: `ticking_grenade` code (800EEEC0..800EF5A8)
-holds no light/blink effect; it must be spawned from data/timeline, not found yet.
+Implemented, with a switch (`config/overrides.txt`, `--override ADDR=off`):
+* **W15 gc_one_move_each, 800889BC** (the GC battle-result handler; the symbol table calls it
+  `soundReallyStopAll`). The handler ends by storing the next turn's player at manager+0x17C: the
+  winner, so a winner moves again. The override remembers the value on entry (the player who just
+  moved), runs the original, then stores 1 minus that. Battlefront II alternated turns. Not tested in
+  a GC match (no scripted GC walk yet); only that the override installs (`override 800889BC ... on`).
+
+Not implemented; what was found:
+* **W1 grenade glow.** On the Wii the blink is not spawned in `CreateStims` (800EF5B8): that function
+  only steps the blink cycle (`sub_8029ED4C`) and sets the glow colour on the effect handle held at
+  projectile+0x64 (`sub_800F3FF4`). The handle is created elsewhere (the projectile's setup, via
+  `sub_800DEC24`) and the release call is still unidentified, so no override yet.
+* Choke, jump-stab, pilot sidestep/pull-up/lead, hero limit, story fixes, flame, sprint, AI set: not started.
+
+## Bot-probe follow-ups
+
+* The recorder now starts when 10 bots have labels (the match populating), not at boot.
+* Position cross-check against the player: not done (the player's position address is not known
+  yet). Instead a plausibility test on the 1 Hz track: of 992 bot-seconds with a position, median
+  speed 0, p95 17 m/s, p99 160 m/s, max 1e33: the field is garbage for some bots (flying, dead).
+  The reader now drops |coord| > 5000 and counts a jump of 40 m or more in a second as a respawn.
+  Hoth after both filters: 11 bots, 521 bot-seconds, 35.5 % moving. Treat as indicative only.
