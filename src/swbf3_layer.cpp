@@ -11,7 +11,7 @@
 #include <cmath>
 
 namespace {
-PPCFunc o_path_to_entry, o_reloc, o_read, o_hang;
+PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard;
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
 
 // SWBF3_GPWATCH=1: every 5 s, the engine's GP-position bookkeeping (803F1C74,
@@ -183,6 +183,30 @@ void install() {
     rt_override(0x804C5184, "WPADControlLed", [](PPCContext& c) { c.r[3] = 0; });   // WPAD_ERR_NONE
     rt_override(0x804C3854, "WPADSetClearDeviceCallback", [](PPCContext& c) { c.r[3] = 0; });   // no previous callback
     rt_override(0x804CF6A8, "KPADSetSensorHeight", [](PPCContext&) {});
+
+    // docs/fixes.md #1. AIGroupBF::sub_8005942C (guest 8005942C) copies a route's
+    // node chain (head at obj+8, next at node+8, ends at a null node or one whose
+    // +4 is 0) into a new AI order. Its loop has no bound: a chain that loops back on
+    // itself never ends (Polis Massa hang). Only the first count+1 <= 0x7D nodes are
+    // stored, so a chain still running after 0x400 nodes is cut there; a sound chain
+    // is never touched. r3 this, r4 &handle; the handle table is this+0x40.
+    o_route_copy = rt_override(0x8005942C, "AIGroupBF::sub_8005942C", [](PPCContext& c) {
+        uint32_t tab = c.r[3] + 0x40, h = c.r[4] ? ld32(c.r[4]) : 0;
+        uint32_t idx = h >> 22, ent = h && idx < ld32(tab + 8) ? ld32(ld32(tab + 0xC) + idx * 4) : 0;
+        uint32_t obj = ent && ld32(ent) == h ? ld32(ent + 4) : 0, n = obj ? ld32(obj + 8) : 0;
+        for (uint32_t i = 0; n && ld32(n + 4); n = ld32(n + 8), ++i)
+            if (i == 0x400) {
+                st32(n + 8, 0);
+                rt_log("fix: route chain at %08X still running after 0x400 nodes: cut (8005942C)", obj);
+                break;
+            }
+        o_route_copy(c);
+    });
+    // docs/fixes.md #3 probe: SWBF3_FIXLOG=1 logs each scoreboard menu creation.
+    o_scoreboard = rt_override(0x8018BB54, "create_GUI_Menu_Scoreboard_BF", [](PPCContext& c) {
+        if (std::getenv("SWBF3_FIXLOG")) rt_log("fix: GUI_Menu_Scoreboard_BF created");
+        o_scoreboard(c);
+    });
 }
 RtGameLayer layer("swbf3", install);
 }  // namespace
