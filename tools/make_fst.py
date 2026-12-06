@@ -15,10 +15,10 @@ import struct
 import sys
 
 
-def build(files_dir):
-    def key(n):
-        return n.lower()
-
+def build(files_dir, overlay_dir=None):
+    """FST bytes of files_dir plus overlay_dir (same relative layout; an overlay
+    file replaces the one under files_dir, so its size is the one the FST states,
+    and an overlay-only file is added). Returns (bytes, entries, aliases)."""
     entries, names = [], bytearray(b"\0")          # root has the empty name at 0
 
     def name_off(n):
@@ -27,41 +27,52 @@ def build(files_dir):
         return o
 
     off = 0x40000000
-    aliases = []
+    aliases = []                                    # (relative path, source) copied into the overlay
 
-    def listing(path):
-        """{name: host path}; a `data` directory also gets its sibling
-        `gendata`'s files it lacks (the engine asks for embed_wi_v4/data/bf/
-        mgrsetup/particlemgr.war; the unpacked tree has it only under gendata/)."""
-        items = {n: os.path.join(path, n) for n in os.listdir(path)}
-        rel = os.path.relpath(path, files_dir).replace("\\", "/").split("/")
+    def listing(rel):
+        """{lowercase name: (name, host path)} of the directory `rel` (a list of names). Sources, last wins:
+        files/, a `data` directory's sibling `gendata` files it lacks (the engine asks for
+        embed_wi_v4/data/bf/mgrsetup/particlemgr.war; the unpacked tree has it only under gendata/),
+        and the overlay."""
+        items = {}
+
+        def add(d, over):
+            if os.path.isdir(d):
+                for n in os.listdir(d):
+                    if over or n.lower() not in items:
+                        items[n.lower()] = (items[n.lower()][0] if n.lower() in items else n, os.path.join(d, n))
+
+        add(os.path.join(files_dir, *rel), True)
         if "data" in rel:
             k = len(rel) - 1 - rel[::-1].index("data")
-            g = os.path.join(files_dir, *rel[:k], "gendata", *rel[k + 1:])
-            if os.path.isdir(g):
-                for n in os.listdir(g):
-                    items.setdefault(n, os.path.join(g, n))
+            g = [files_dir, *rel[:k], "gendata", *rel[k + 1:]]
+            if os.path.isdir(os.path.join(*g)):
+                before = set(items)
+                add(os.path.join(*g), False)
+                for key in sorted(set(items) - before):
+                    if os.path.isfile(items[key][1]):
+                        aliases.append((os.path.join(*rel, items[key][0]), items[key][1]))
+        if overlay_dir:
+            add(os.path.join(overlay_dir, *rel), True)
         return items
 
-    def walk(path, parent):
+    def walk(rel, parent):
         nonlocal off
-        items = listing(path)
-        for n in sorted(items, key=key):
-            p = items[n]
+        items = listing(rel)
+        for key in sorted(items):
+            n, p = items[key]
             if os.path.isdir(p):
                 i = len(entries)
                 entries.append([1, name_off(n), parent, 0])
-                walk(p, i)
+                walk(rel + [n], i)
                 entries[i][3] = len(entries)       # one past its last entry
             else:
                 size = os.path.getsize(p)
-                if os.path.dirname(p) != path:     # an alias: the runtime reads it from the overlay
-                    aliases.append((os.path.join(os.path.relpath(path, files_dir), n), p))
                 entries.append([0, name_off(n), off >> 2, size])
                 off = (off + size + 0x7FFF) & ~0x7FFF
 
     entries.append([1, 0, 0, 0])
-    walk(files_dir, 0)
+    walk([], 0)
     entries[0][3] = len(entries)
     out = bytearray()
     for typ, no, a, b in entries:
@@ -82,13 +93,18 @@ def main():
     fst_path, orig = os.path.join(sysdir, "fst.bin"), os.path.join(sysdir, "fst.orig.bin")
     if not os.path.exists(orig):
         os.replace(fst_path, orig)
-    data, n, aliases = build(files)
+    overlay = os.path.join(root, "overlay", "files")
+    data, n, aliases = build(files, overlay)
     import shutil
-    for rel, src in aliases:                       # copies under EXTRACT_DIR/overlay (wiikit disc.cpp)
-        dst = os.path.join(root, "overlay", "files", rel)
+    copied = 0
+    for rel, src in aliases:                       # copies under EXTRACT_DIR/overlay (wiikit disc.cpp); a mod's file stays
+        dst = os.path.join(overlay, rel)
+        if os.path.exists(dst):
+            continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(src, dst)
-    print(f"{len(aliases)} gendata aliases copied to overlay/files")
+        copied += 1
+    print(f"{copied} gendata aliases copied to overlay/files")
     with open(fst_path, "wb") as f:
         f.write(data)
     boot = bytearray(open(os.path.join(sysdir, "boot.bin"), "rb").read())

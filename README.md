@@ -33,6 +33,13 @@ compiler (tested: MinGW-w64 g++ 16.1), and SDL3 for `wiiboot` (tested:
 `patches/wiikit-local.patch` to `third_party/wiikit`. Running: see
 `docs/bringup_log.md`.
 
+## Mods
+
+`mods/` holds per-mod folders (`mod.ini`, a build script, optional `disc/` replacement
+files) that `tools/setup_run.py` overlays on the game's files when it makes the run
+folder. Mods are built from your own copy of the game; nothing of it is in the repo.
+See [docs/MODDING.md](docs/MODDING.md).
+
 ## Credits
 
 * [wiikit](https://github.com/vs-sr-dev/wiikit) by vs-sr-dev (MIT): the
