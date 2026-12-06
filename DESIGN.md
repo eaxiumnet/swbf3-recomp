@@ -4,6 +4,31 @@ Target: Star Wars Battlefront III, Wii, build r2.91120a, `main.dol`
 (sha256 `3fe0536012da6cc0a3e6da240e1790edff4e5e05e4eb04fa883f0914fd6c9b5e`,
 7,585,792 bytes, entry `800060A4`). Date: 2026-12-06.
 
+## 00. Status update: M2 and M3 reached (2026-12-06, evening)
+
+* Boot: 31 of 31 boots reach the title (B8, a lost async completion, fixed
+  by a longer IOS reply latency; `docs/bringup_log.md`).
+* Menus: profile creation (on-screen keyboard; saved to the NAND), main
+  menu, Play, Arcade, Instant Action's map list, all driven by scripted
+  input (`SWBF3_SCRIPT`, `tools/play.sh`).
+* **M3: an Instant Action match loads and plays** (Instant Play, faction
+  auto-assign, spawn: troopers on the ground map, HUD, respawn timer).
+* wiikit changes offered upstream as PR descriptions: `docs/upstream_wiikit.md`.
+
+Renderer option to evaluate after M2 (from swbf3-revival's
+`research/hd_update_precedents.md`): **Aurora** (MIT), a GX implementation on
+WebGPU (Dawn: D3D12, Vulkan, Metal), used by the Twilight Princess port
+Dusklight and by Wind Waker Recomp, with Dolphin-format HD texture
+replacement (`tex1_WxH_<XXH64>_<fmt>`). It targets the APIs the upscalers
+need (section 7) and would let Dolphin HD packs load unchanged. Questions
+before choosing it over extending wiikit's GL 4.5 renderer: Aurora's input
+is the GX API (calls), while wiikit renders from the FIFO and this game
+writes most GX state straight into the FIFO (`docs/gx_inventory.md` 0.1),
+so it needs a FIFO-to-Aurora front end or a wiikit backend on Aurora's
+lower layer; how it does EFB copies to RAM and FIFO breakpoints; and where
+per-draw previous matrices (motion vectors) would hook in. Not evaluated
+in code yet.
+
 ## 0. Status update: M1 reached (2026-12-06, same day)
 
 `wiiboot` boots `main.dol` from `__start` through the SDK, the FRD engine's
