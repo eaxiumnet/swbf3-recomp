@@ -150,10 +150,16 @@ clock thread. Output goes to SDL3 at 32 kHz, and SDL resamples to the device rat
 
 ## Gaps
 
-- **Cutscene audio (cs00c/cs00d) not checked.** The scripted walk reached STORY CAMPAIGN,
-  with menu music playing, but did not start the Prologue: the cursor needs pointer
-  navigation. The cutscene sound files are `english/cs0*_stereo_mix.dsp` and
-  `english/cutscene*_voice.dsp`. They are disc streams, so the A2 reserve protects them.
+- **Cutscene audio (cs00a-cs00d) not checked: the Prologue crashes while loading.**
+  The scripted walk picked PROLOGUE with the pointer at (-0.41, -0.56) on the Story
+  screen. The game then resolved the cutscene streams `english/cs0_stereo_mix.dsp`,
+  `cs0c_stereo_mix.dsp` and `cs0d_stereo_mix.dsp`, and the mocap for scene_00b/00c.
+  Both runs crashed on the hyperspace loading screen, with any audio setting, so the crash
+  is not in the audio code:
+  - native audio (`prologue`): a guest write at 0x410 in `CAnimTree::Load`;
+  - every audio override off (`prologue_emu`): a guest write at 0 in `hkPoolMemory`.
+
+  The cutscene streams are lines (`/english/`), so the A2 reserve never refuses them.
 - **Not a full AX API rewrite.** The game's own AX library still runs recompiled. It owns
   voice allocation, `AXSetVoice*` and PB sync. A native `AXSetVoice*` set means naming the
   block 804AF518..804AFF48 first. Native output is still SDL3 fed at 32 kHz through

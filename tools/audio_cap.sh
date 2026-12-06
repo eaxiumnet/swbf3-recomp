@@ -14,6 +14,6 @@ export PATH=/c/ProgramData/mingw64/mingw64/bin:$PATH
 mkdir -p "$CAPS"; cd "$RUN" || exit 1
 rm -rf shadercache shaderlist.txt "dump_$NAME"; mkdir -p "dump_$NAME"
 env WIIKIT_AUDIODUMP="$CAPS/$NAME.wav" "$@" "$REPO/build/cmake-gcc/wiiboot.exe" extract --nand nand --fonts fonts \
-    --keys "$REPO/config/keys.txt" --overrides "$REPO/config/overrides.txt" --symbols "$REPO/build/recomp/symbols.tsv" --window 1280x720 --dump "dump_$NAME" --dump-every 600 \
+    --keys "$REPO/config/keys.txt" --overrides "$REPO/config/overrides.txt" --symbols "$REPO/build/recomp/symbols.tsv" --window 1280x720 --dump "dump_$NAME" --dump-every ${EVERY:-600} \
     --quit-after "$SECS" $OVR > "$CAPS/$NAME.log" 2>&1
 echo "$NAME: rc $?, $(ls dump_$NAME | wc -l) frames, $CAPS/$NAME.wav"
