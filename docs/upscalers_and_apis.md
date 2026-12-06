@@ -62,6 +62,8 @@ Sources for table (also mapped to row citations above):
 
 ## 5. Recommendation
 
+> Superseded for the API choice by `docs/renderer_plan.md` (2026-12-06): Vulkan first (native on Windows, Linux and Steam Deck; thin winevulkan under Proton), D3D12 second, both through NVRHI; GL kept as reference.
+
 1. API: **D3D12 on Windows as the single renderer path**, with Steam Deck via Proton/vkd3d-proton. Revisit native Vulkan only if the Deck port must be native from day one.
 2. First upscaler: **FSR 2.x (or the FSR 3.1 upscaler from FidelityFX SDK 2.x)**. MIT, cross-vendor, DX12 and Vulkan, needs colour + depth + motion vectors + jitter that the renderer will likely have anyway.
 3. Zero-input fallback and cheap option: **FSR 1 (EASU + RCAS)**, which needs colour only, and/or **NIS** (MIT) for sharpening.
