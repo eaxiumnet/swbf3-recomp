@@ -1,0 +1,10 @@
+# Switch tables wiikit's linear constant tracker cannot size, given by hand.
+# bctr_addr  table_base  count   # evidence
+# hkpConvexVerticesShape::vf12: r6 = lis 0x8074 is set before a loop entry the
+# tracker sees after a second `lis r6, 0x8065`; cmplwi r0,15 bounds the index;
+# all 16 words point into the function.
+8056B638  8073AE38  16
+# Not tables (a bctr through lwzx that is a real indirect call), kept as
+# indirect tail calls and not counted as unresolved:
+# notable 8046E66C   __ptmf_scall: CodeWarrior pointer-to-member virtual call
+notable 8046E66C

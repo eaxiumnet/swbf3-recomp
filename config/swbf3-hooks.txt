@@ -1,0 +1,6 @@
+# SWBF3 (r2.91120a) hooks, read in addition to wiikit/runtime/hooks.txt.
+# One guest function name per line (names from guest_symbols_r2.91120a.tsv);
+# `@name` for a data symbol. Empty for M0: wiikit's own list already finds
+# 43 of its names in this executable (OS context switch, console, WPAD, KPADInit/Read...).
+# M1 candidates (see DESIGN.md): reset_kpad, read_kpad_stick (the 2008 KPAD's
+# internals), and any FRD engine calls that touch hardware directly.

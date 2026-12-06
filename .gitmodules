@@ -1,0 +1,6 @@
+[submodule "third_party/wiikit"]
+	path = third_party/wiikit
+	url = https://github.com/vs-sr-dev/wiikit.git
+[submodule "third_party/pc-thelaststory"]
+	path = third_party/pc-thelaststory
+	url = https://github.com/vs-sr-dev/pc-thelaststory.git

@@ -1,0 +1,13 @@
+# Generated from the game's main.dol: derived game code, never commit.
+build/
+gen/
+# Game data of any kind
+*.dol
+*.elf
+*.iso
+*.wbfs
+*.rvz
+*.wia
+*.pak
+*.pak.*
+__pycache__/
