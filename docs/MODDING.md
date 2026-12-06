@@ -93,12 +93,12 @@ community, put them anywhere, set `FRD_RESCOMP`.
 
 ## The mods
 
-Built and tested on our build (wiiboot, a smoke run to an Instant Action match). `on` is the default state.
+`on` is the default state. What was tested: see "Results on our build".
 
 | Folder | on | What | Needs |
 |---|---|---|---|
 | `10-prompt-fixes` | 1 | fixes a hint tag the game cannot resolve | nothing |
-| `20-hd-ui` | 0 | ~270 menu/HUD textures at the 360's resolution | numpy, `X360_MISCTEX` |
+| `20-hd-ui` | 0 | 243 menu/HUD textures from the 360 build, capped at 256 px | numpy, `X360_MISCTEX` |
 | `30-fog-distance` | 0 | pushes the Wii fog back on 6 maps | `FRD_RESCOMP` |
 | `40-tree-lod` | 0 | Endor trees keep detailed models farther | `FRD_RESCOMP` |
 | `60-bolt-range` | 0 | vehicle/turret bolts reach 400 m | `FRD_RESCOMP` |
@@ -122,12 +122,25 @@ string tables (`dump`, `set`, `build`; run it with no arguments for the usage).
 
 `tools/x2t_to_wit.py` converts the 360 build's UI textures to the Wii `.wit`
 format at the 360's resolution, for every UI texture whose 360 art matches the
-Wii art (a correlation test; 273 files, 15 MB). It keeps the Wii texture class.
-**GX limits a texture to 1024 x 1024** (10-bit size fields), so every output is
-capped at 1024 on the long side (`--max-side`); the five textures that came
-out larger on the PC executable (`bf_logo_alpha` 1280x720, `title_screen_widescreen`
-1920x1080, `map_coruscant_bg`, `cruiser_interior_map`, `sniper_reticule`) are
-box-halved to fit. See "Results" for how they behave on our build.
+Wii art (a correlation test; it keeps the Wii texture class and skips art that
+differs). The mod builds it with a **256 px cap** (243 files, 3.4 MB).
+
+Why 256: on our build the Wii's 64 MB MEM2 is nearly full during a level load.
+Tested on a Kashyyyk Instant Action load: the full set capped at 1024 (273
+files, 15 MB) crashed the level load 4 of 4 times (a Havok pool allocation
+returns NULL: `guest write at 00000000` in `hkPoolMemory`), the 512 cap (8.4 MB)
+crashed it (`CAnimTree::Load`, NULL), the 256 cap loaded and played. The same
+map without the mod loaded (2 of 2). `HD_UI_MAX_SIDE=512` (or `--max-side`)
+overrides the cap if you want to try it with more memory (`WIIKIT_MEM2_SIZE`,
+`docs/upstream_wiikit.md` item 3). GX also limits a texture to 1024 x 1024
+(10-bit size fields), so no output is ever larger than that.
+
+The five textures over 1 MB that broke the logo on the PC executable
+(`bf_logo_alpha`, `title_screen_widescreen`, `map_coruscant_bg`, `cruiser_interior_map`,
+`sniper_reticule`): `bf_logo_alpha` at 640x360 (the 360's 1280x720 halved to fit GX),
+tested on its own beside the 256 set, **draws correctly on the title screen** here.
+`title_screen_widescreen` is 960x540 already (the 360's 1920x1080 does not fit GX) and is left
+alone. The other three are 256/512-px textures that the 256 cap leaves unchanged.
 
 ### 30-fog-distance
 
@@ -174,6 +187,30 @@ For `.res`-based mods (managers, templates), copy `60-bolt-range/build.py`:
 `Rescomp.decompile(war)` gives the text, you edit it, `Rescomp.compile(war, res, out)`
 writes the `.war`. Keep the edit small and check it by decompiling the result
 and diffing: only the lines you meant should differ.
+
+## Results on our build
+
+Tested with wiiboot (a copy of the 2026-12-06 build), scripted input like `tools/smoke.sh`
+(boot, profile "A", Play, Arcade, Instant Action, a planet picked with the pointer, a match),
+`WIIKIT_DISCLOG=1`. Screenshots are kept outside git. "Served" means the log shows
+`disc: extract/overlay/files/<path>`.
+
+| Mod | Result |
+|---|---|
+| overlay + FST sizes | works: a replacement of another size (`90-example-string`, the main-menu hint 31 bytes longer) is read in full and drawn |
+| `10-prompt-fixes` | built, string file served on every boot; the training level itself was **not** played, so the Rancor hint is unverified in game |
+| `20-hd-ui` | 256 cap: title, menus, Instant Action map list, spawn menu and HUD draw, match loads (Kashyyyk, 2 of 2 reached); 512 and 1024 caps crash the level load (memory, above); the 640x360 logo draws |
+| `30-fog-distance`, `40-tree-lod`, `60-bolt-range` | built; decompile-diff shows only the intended lines; served; Kashyyyk match loads and runs with all three. **No visual or in-play A/B was captured**: the scripted spawn looks at a hangar ceiling, so fog, tree LOD (Endor) and bolt range (needs a vehicle) are unverified |
+
+Known problems of the base build that you will meet while testing (not caused by mods):
+
+* **A menu stall**: about half of the scripted runs, with or without mods, stop rendering
+  right after Arcade is picked, always after the same 902nd disc read
+  (`textures/3d517703.wit`), the main loop frozen. Retry the run.
+* **Button glyphs in prompts show as digits**: "Play as Darth Vader? to accept 4" - the
+  button icon is a glyph of the Wii's system font, which the free font replacement does
+  not have. Not a string problem; a string mod cannot fix it.
+* A level load can still die in a Havok allocation (NULL write) when memory is short; see 20-hd-ui.
 
 ## What is not modded here
 
