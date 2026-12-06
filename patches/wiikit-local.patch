@@ -32,6 +32,23 @@ index db1b158..5642c93 100644
                  data = name.startswith("@")
                  name = name.lstrip("@")
                  s = by_name.get(name)
+diff --git a/runtime/ax.cpp b/runtime/ax.cpp
+index dc97745..5b388c8 100644
+--- a/runtime/ax.cpp
++++ b/runtime/ax.cpp
+@@ -646,6 +646,12 @@ bool ax_load_coefs(const char* dir) {
+     return true;
+ }
+ 
++// A port's own polyphase table (4 tables x 128 phases x 4 taps, Q15) in place of dsp_coef.bin.
++void ax_set_coefs(const int16_t* c) {
++    std::memcpy(coefs, c, sizeof coefs);
++    have_coefs = true;
++}
++
+ // One command list (the micro-code's "0xBABE" task): runs to the END command.
+ void ax_command_list(uint32_t addr) {
+     if (g_gamecube) return gc_command_list(addr);
 diff --git a/runtime/boot.cpp b/runtime/boot.cpp
 index 3941f3b..4301c35 100644
 --- a/runtime/boot.cpp
@@ -252,6 +269,22 @@ index f3b4379..2a436ae 100644
             (unsigned long long)st.readbacks);
  }
 +void gx_set_fifo_overflow(bool on) { g_fifo_overflow = on; }
+diff --git a/runtime/hw.cpp b/runtime/hw.cpp
+index fbd8e9f..715adec 100644
+--- a/runtime/hw.cpp
++++ b/runtime/hw.cpp
+@@ -1029,3 +1029,11 @@ void hw_init() {
+     if (g_gamecube) aram.assign(0x01000000, 0);
+     vi_frame_tb = os_tb_now();
+ }
++
++// A port that mixes the AX command list itself (no DSP task): each frame it
++// mixed counts as the DSP's, so the AI still waits for a frame per block.
++void hw_ax_frame_mixed() {
++    std::lock_guard<std::recursive_mutex> lk(g_hw);
++    dsp_ucode = Ucode::AX;
++    ++dsp_frames;
++}
 diff --git a/runtime/ios.cpp b/runtime/ios.cpp
 index d01a105..00f8539 100644
 --- a/runtime/ios.cpp
@@ -324,7 +357,7 @@ index c544428..e2e8d05 100644
  // Returns the entry point, or 0 on failure.
  uint32_t mem_load_dol(const char* path);
 diff --git a/runtime/rt.h b/runtime/rt.h
-index daf73d5..1ed1437 100644
+index daf73d5..bfe4591 100644
 --- a/runtime/rt.h
 +++ b/runtime/rt.h
 @@ -26,6 +26,17 @@ void rt_backtrace(const PPCContext& c, FILE* out, int max = 24);
@@ -357,6 +390,15 @@ index daf73d5..1ed1437 100644
  void wpad_install();                               // WPAD/KPAD hooks
  // KPADStatus's size in the game's SDK (KPADRead fills whole samples): 0xF0
  // by default; the SDKs of 2006-07 have 0x84. The fields up to 0x5F agree.
+@@ -109,6 +125,8 @@ void wpad_filter_classic(int chan, ClassicState& s);  // the port's filter, if i
+ void ax_command_list(uint32_t addr);               // the AX micro-code: mix one frame
+ uint8_t aram_read(uint32_t addr);                  // the GameCube's ARAM (hw.cpp), where its AX reads samples
+ bool ax_load_coefs(const char* dir);               // dsp_coef.bin: the polyphase resampler's table
++void ax_set_coefs(const int16_t* coefs);           // or a port's own table: 0x800 Q15 values
++void hw_ax_frame_mixed();                          // a port mixed a frame without the DSP (hw.cpp's AI waits for one a block)
+ void audio_init(bool enabled);                     // the host's audio device (SDL3); false: none
+ // A block the AI DMA starts playing: frames of big-endian 16-bit stereo,
+ // right then left, as the Wii's AI reads them.
 diff --git a/runtime/video.cpp b/runtime/video.cpp
 index 8fa3ddb..cadabd0 100644
 --- a/runtime/video.cpp
