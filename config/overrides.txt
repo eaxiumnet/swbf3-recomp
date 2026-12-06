@@ -5,3 +5,11 @@
 804C5184=on   # WPADControlLed: return WPAD_ERR_NONE (WPAD's control blocks never start)
 804C3854=on   # WPADSetClearDeviceCallback: return no previous callback (no WUD)
 804CF6A8=on   # KPADSetSensorHeight: nothing to do without a sensor bar
+# Audio (src/swbf3_audio.cpp, docs/audio.md)
+804B60C4=on   # DSPSendMailToDSP: native AX, the command list mixed at once (off: wiikit's DSP model)
+804AE064=on   # __AXOutInitDSP: native AX, no DSP task (switch together with 804B60C4)
+804AC5A4=off  # AXInitSpecifyMem: 96 AX voices (A1). Off: a level load corrupts memory with it on
+804B1C60=off  # MIXInit: its table for 96 voices (with 804AC5A4)
+8042653C=on   # sound stream manager init: 20 disc-stream slots in place of 15 (A2)
+8042681C=on   # stream slot allocator: keep the last 6 for lines/music/cutscenes, 4 copies at most (A2)
+8042CA64=on   # stream path: learns which streams the allocator may refuse (with 8042681C)
