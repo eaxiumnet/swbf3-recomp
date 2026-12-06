@@ -48,8 +48,11 @@ if(SDL3_FOUND)
   target_include_directories(wiikit_hw PUBLIC ${_rt})
   target_link_libraries(wiikit_hw PUBLIC SDL3::SDL3)
   if(NOT MSVC)
-    target_compile_options(wiikit_hw PRIVATE -g)      # host stacks in gdb when a boot hangs
-    target_compile_options(wiikit_core PRIVATE -g)
+    # -g: host stacks in gdb when a boot hangs. -O2 for the runtime (the GX
+    # decoder and texture hashing run on the game thread): the generated code
+    # stays at the build type's -O1 (its size makes -O2 slow to build)
+    target_compile_options(wiikit_hw PRIVATE -g -O2)
+    target_compile_options(wiikit_core PRIVATE -g -O2)
   endif()
   add_executable(wiiboot ${_rt}/wiiboot.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/swbf3_layer.cpp)
   target_link_libraries(wiiboot wiikit_core wiikit_hw recomp)

@@ -321,6 +321,11 @@ void install() {
     // callback once a frame is complete, never moves: a freeze (with the
     // audio silent) in about half the menu walks. Held on the host instead.
     if (!std::getenv("SWBF3_FIFO_OVERFLOW")) gx_set_fifo_overflow(false);
+    // The engine draws "[ART] No lights setup" (80702D18) and "[ART] Only 1
+    // directional light" (80702D30) over the picture when a scene's lighting
+    // data is short (the shipped frontend, some maps): artists' debug text.
+    // Emptied (SWBF3_ART_WARNINGS=1 keeps them).
+    if (!std::getenv("SWBF3_ART_WARNINGS")) { st8(0x80702D18, 0); st8(0x80702D30, 0); }
     // KPADRead's body strides its samples by 0x84 (mulli r5, r30, 0x84 at
     // 804D1958): the Aug 2007 KPAD's KPADStatus.
     wpad_set_kpad_status_size(0x84);
