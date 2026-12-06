@@ -125,6 +125,8 @@ void replace(std::string& s, const std::string& a, const std::string& b) {
     s.replace(i, a.size(), b);
 }
 
+// bumped whenever vk_vs/vk_fs change what they write: SPIR-V cached by an older rewrite is not used
+constexpr const char* VK_REWRITE = "vk-rewrite-2";
 const char* PC_BLOCK = "layout(push_constant) uniform PC { uint xf_base; uint ps_index; } pc;\n";
 
 // gxshader.cpp's GLSL for GL to Vulkan GLSL
@@ -134,7 +136,7 @@ void vk_vs(std::string& s) {
                 "uint XU(uint a) { return ring[pc.xf_base + (a >> 2)][a & 3u]; }");
     replace(s, "out vec4 v_col0;\nout vec4 v_col1;\nout vec3 v_tc[8];",
             "layout(location = 0) out vec4 v_col0;\nlayout(location = 1) out vec4 v_col1;\nlayout(location = 2) out vec3 v_tc[8];");
-    replace(s, "    gl_Position = clip;", "    gl_Position = clip;\n    gl_Position.y = -gl_Position.y;\n    gl_PointSize = 1.0;");
+    replace(s, "    gl_Position = clip;", "    gl_Position = clip;\n    gl_PointSize = 1.0;");
 }
 void vk_fs(std::string& s) {
     size_t a = s.find("layout(std140, binding = 1) uniform PS {");
@@ -207,7 +209,7 @@ Prog* program_for(uint8_t vflags) {
         programs.emplace(std::move(key), it->second);
         return it->second;
     }
-    uint64_t hash = source_hash(source);
+    uint64_t hash = source_hash(std::string(VK_REWRITE) + source);
     std::vector<uint32_t> vspv, fspv;
     bool cached = false;
     if (!opt.shader_cache.empty()) {
@@ -532,13 +534,9 @@ nvrhi::GraphicsPipelineHandle draw_pipe(Prog* p, uint8_t prim, bool tri, uint32_
     d.setPrimType(topo[std::min<uint32_t>((prim_class - 0x90) >> 3, 5)]);
     d.setInputLayout(input_layout).setVertexShader(p->vs).setPixelShader(p->fs).addBindingLayout(draw_layout);
     auto& rs = d.renderState.rasterState;
-    // Which winding is front, as GL's counter-clockwise on the same rows: clockwise for strips
-    // and fans (the title's planet), counter-clockwise for triangles and quads (the title's
-    // Star Destroyer), found by turning each class over; with one winding for all, one of the two
-    // is culled away. shortcut: not explained yet (the transform and viewport are the same for
-    // both); recheck on in-game scenes, and find the cause before D3D12.
-    bool listy = prim_class == 0x90;
-    rs.setScissorEnable(true).setDepthClipEnable(true).setFrontCounterClockwise(listy);
+    // GL's counter-clockwise front, seen through a positive-height Vulkan viewport (draw() passes it
+    // with minY/maxY swapped, which NVRHI's D3D flip turns back) over the same rows, is clockwise
+    rs.setScissorEnable(true).setDepthClipEnable(true).setFrontCounterClockwise(false);
     rs.setCullMode(tri && cull ? (cull == 1 ? nvrhi::RasterCullMode::Back : nvrhi::RasterCullMode::Front) : nvrhi::RasterCullMode::None);
     static const nvrhi::ComparisonFunc zf[8] = {nvrhi::ComparisonFunc::Never, nvrhi::ComparisonFunc::Less, nvrhi::ComparisonFunc::Equal,
                                                 nvrhi::ComparisonFunc::LessOrEqual, nvrhi::ComparisonFunc::Greater, nvrhi::ComparisonFunc::NotEqual,
@@ -628,7 +626,7 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
 
     nvrhi::GraphicsState st;
     st.setPipeline(draw_pipe(p, prim, tri, cull)).setFramebuffer(efb_fb).addBindingSet(draw_set());
-    st.viewport.addViewport(nvrhi::Viewport(vx, vx + 2 * wd * (float)S, vy, vy + 2 * ht * (float)S, 0.0f, 1.0f));
+    st.viewport.addViewport(nvrhi::Viewport(vx, vx + 2 * wd * (float)S, vy + 2 * ht * (float)S, vy, 0.0f, 1.0f));
     st.viewport.addScissorRect(nvrhi::Rect(sx0 * S, sx1 * S, sy0 * S, sy1 * S));
     st.addVertexBuffer(nvrhi::VertexBufferBinding().setBuffer(ring).setSlot(0).setOffset(voff));
     bool quads = prim == 0x80 || prim == 0x88;

@@ -32,23 +32,38 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
     * Logic ops are drawn as a copy, because NVRHI has none.
     * The GX texture LOD clamp (min/max LOD) is not applied.
     * The shader-list warm-up is not done; the SPIR-V cache covers the second run.
-    * **Front-face winding is set by an unexplained rule.** Triangles and quads need
-      counter-clockwise front faces, strips and fans clockwise. This was found by flipping each
-      class on the title screen's Star Destroyer and planet. Find the cause before D3D12.
+    * Winding: the shader no longer negates y. Instead, the viewport has a positive height (handed
+      to NVRHI with minY/maxY swapped, which its D3D-style flip turns back), so rows run as in GL, and
+      GL's counter-clockwise front becomes Vulkan's clockwise for every topology. The title's Star
+      Destroyer and planet, and a match's characters (`match_vkw`), draw correctly. Quads and fans
+      were not checked apart from those scenes. An earlier commit used a per-topology rule; this
+      replaces it.
 * **Match checks** (`tools/match.sh`, 170 s, the smoke script's inputs). Committed master freezes
   in about half of these menu walks, with the FIFO filled behind a breakpoint; the fix is in
   progress on master. These runs therefore used a local, uncommitted switch,
   `SWBF3_NO_FIFO_OVERFLOW=1`, that never raises the CPU FIFO's overflow interrupt, applied the
   same way to every build. Instant Play picks the map at random.
-  * master build (unsplit GL): Dathomir match, about 39 fps at the end.
-  * split GL: Hoth match, 50-56 fps; same programs, about the same draws per frame.
-  * Vulkan: a Hoth match (Interdictor hangar) with the HUD, 35-44 fps, renderer 3.9 ms a frame
-    against GL's 1.6 ms. The scenes differ, so the fps are not comparable yet.
+  * All three reached a match with the HUD. Their numbers are **not comparable**, because the maps
+    differ:
+
+    | build | map | programs | draws/frame | fps | renderer ms |
+    |---|---|---|---|---|---|
+    | master (unsplit GL) | Dathomir | 100 | 516 | 38.9 | 2.7 |
+    | split GL | Hoth | 90 | 663 | 50.0 | 1.6 |
+    | Vulkan | Hoth hangar | 92 | 575 | 35-44 | 3.9 |
+    | Vulkan, winding fix (`match_vkw`) | (map not identified) | 66 | 555 | 60.9 | 4.0 |
+
+  * The same scene, the title screen (25 s, two runs each, same exe): both backends are held at
+    59.9 fps by the game. Renderer time is **GL 0.7-0.8 ms**, **Vulkan 2.8-3.0 ms**, and Vulkan's
+    present costs 0.6 ms against GL's 0.1 ms. GL's figure is probably only its CPU submit time,
+    because GL queues work asynchronously. Vulkan's CPU cost (pipeline/binding-set lookups,
+    per-draw state) is the first thing to profile.
   * Twice, Vulkan drew Mustafar (Heroes vs Villains). One load stalled. In the other, the guest
     read address 0 in `setup_file_mgr::vf11`, which is game code; there were no EFB peeks. GL has
     not drawn Mustafar yet, so whether this depends on the renderer is [?].
-  * Vulkan does not match GL in one place: a step on the title planet's horizon, near the screen
-    centre [?].
+  * A step on the title planet's horizon was seen in Vulkan before the winding fix. It is not
+    visible in the title frame after the fix (`run_renderer/dw/`), but has not been compared side
+    by side with GL [?].
 * **R2 (Vulkan only):**
   * `--scale N` (integer render scale, as GL).
   * `--msaa N`: a multisampled EFB, resolved before every EFB copy and read-back. The depth copy
