@@ -706,7 +706,17 @@ void video_retrace() {
 // ---- the window --------------------------------------------------------------------------------
 void video_run(const char* title) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) rt_die("video: SDL_Init: %s", SDL_GetError());
-    be = render_backend_gl(opt);
+#ifdef SWBF3_VULKAN
+    if (opt.renderer == "vulkan") be = render_backend_vulkan(opt);
+#endif
+    if (!be && !opt.renderer.empty() && opt.renderer != "gl") rt_die("video: no renderer '%s' in this build (gl%s)", opt.renderer.c_str(),
+#ifdef SWBF3_VULKAN
+                                                                      ", vulkan"
+#else
+                                                                      ""
+#endif
+    );
+    if (!be) be = render_backend_gl(opt);
     // 720 lines at the screen's shape unless --window says otherwise;
     // fullscreen is SDL's borderless one at the desktop's mode: the other
     // windows stay, and the picture keeps its shape with bars at the sides

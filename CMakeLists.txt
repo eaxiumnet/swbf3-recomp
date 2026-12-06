@@ -6,7 +6,7 @@
 #   wiiboot    the full runtime (OS, GX, IOS, audio, video). Only when SDL3 is
 #              found (-DCMAKE_PREFIX_PATH=<SDL3>); target of M1.
 cmake_minimum_required(VERSION 3.20)
-project(swbf3_recomp CXX)
+project(swbf3_recomp C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -52,6 +52,30 @@ if(SDL3_FOUND)
   if(NOT MSVC)
     target_compile_options(wiikit_hw PRIVATE -g)      # host stacks in gdb when a boot hangs
     target_compile_options(wiikit_core PRIVATE -g)
+  endif()
+  # The Vulkan backend (docs/renderer_plan.md): NVRHI, glslang and Vulkan-Headers in deps/
+  # (tools/get_render_deps.sh). NVRHI's D3D12 backend does not build with MinGW (its
+  # d3d12.h methods that return structs), so D3D12 is off here.
+  set(_deps ${CMAKE_CURRENT_SOURCE_DIR}/deps)
+  if(EXISTS ${_deps}/nvrhi/CMakeLists.txt AND EXISTS ${_deps}/glslang/CMakeLists.txt AND EXISTS ${_deps}/Vulkan-Headers/CMakeLists.txt)
+    set(NVRHI_WITH_DX12 OFF CACHE BOOL "" FORCE)
+    set(NVRHI_WITH_VALIDATION OFF CACHE BOOL "" FORCE)
+    set(NVRHI_INSTALL OFF CACHE BOOL "" FORCE)
+    set(NVRHI_FETCH_VULKAN_HEADERS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+    set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    add_subdirectory(${_deps}/Vulkan-Headers ${CMAKE_BINARY_DIR}/deps/Vulkan-Headers EXCLUDE_FROM_ALL)
+    add_subdirectory(${_deps}/nvrhi ${CMAKE_BINARY_DIR}/deps/nvrhi EXCLUDE_FROM_ALL)
+    add_subdirectory(${_deps}/glslang ${CMAKE_BINARY_DIR}/deps/glslang EXCLUDE_FROM_ALL)
+    target_sources(wiikit_hw PRIVATE src/render/video_vk.cpp)
+    target_compile_definitions(wiikit_hw PRIVATE SWBF3_VULKAN=1)
+    target_link_libraries(wiikit_hw PUBLIC nvrhi_vk nvrhi glslang glslang-default-resource-limits SPIRV Vulkan::Headers)
+    message(STATUS "renderer: Vulkan backend on")
+  else()
+    message(STATUS "renderer: Vulkan backend off (run tools/get_render_deps.sh)")
   endif()
   add_executable(wiiboot ${_rt}/wiiboot.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/swbf3_layer.cpp)
   target_link_libraries(wiiboot wiikit_core wiikit_hw recomp)

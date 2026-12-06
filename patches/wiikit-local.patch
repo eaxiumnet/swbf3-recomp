@@ -232,10 +232,20 @@ index 8fa3ddb..930ff62 100644
  ClassicState video_classic(int chan) {
      std::lock_guard<std::mutex> lk(pad_mx);
 diff --git a/runtime/video.h b/runtime/video.h
-index 3853216..ee3b699 100644
+index 3853216..dc56d9e 100644
 --- a/runtime/video.h
 +++ b/runtime/video.h
-@@ -91,6 +91,9 @@ void video_configure(const VideoOptions& o);
+@@ -78,6 +78,9 @@ struct VideoOptions {
+     // the background as the game starts, before it first draws with them.
+     std::string shader_list;                 // the list this machine's runs add to; empty = none
+     std::vector<std::string> shader_lists;   // lists only read (--shader-list): a port's own
++    std::string renderer;                    // the backend (a port's renderer: gl, vulkan); empty = the port's default
++    int msaa = 1;                            // samples per EFB pixel
++    int aniso = 1;                           // maximum anisotropy of mip-mapped linear sampling
+     int input = -1;                          // channel 1's sources, INPUT_MODE_* (windows.h has INPUT_*); -1: the key file's
+ };
+ enum { INPUT_MODE_AUTO, INPUT_MODE_PAD, INPUT_MODE_KEYBOARD };
+@@ -91,6 +94,9 @@ void video_configure(const VideoOptions& o);
  // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).
  struct PadState { uint32_t buttons = 0; float x = 0, y = 0; bool pointer = false, shake = false; int tilt = 0; float sx = 0, sy = 0; };
  PadState video_pad();
@@ -245,3 +255,17 @@ index 3853216..ee3b699 100644
  // A Classic Controller on each of the four channels (for a game that plays
  // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
  // DualSense, Switch Pro...) are Classic Controllers, on channels in the
+diff --git a/runtime/wiiboot.cpp b/runtime/wiiboot.cpp
+index 245344a..8b0452e 100644
+--- a/runtime/wiiboot.cpp
++++ b/runtime/wiiboot.cpp
+@@ -66,6 +66,9 @@ int main(int argc, char** argv) {
+         else if (!std::strcmp(argv[i], "--no-video")) vo.enabled = false;
+         else if (!std::strcmp(argv[i], "--no-audio")) audio = false;
+         else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) vo.scale = std::atoi(argv[++i]);
++        else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) vo.renderer = argv[++i];
++        else if (!std::strcmp(argv[i], "--msaa") && i + 1 < argc) vo.msaa = std::max(1, std::atoi(argv[++i]));
++        else if (!std::strcmp(argv[i], "--aniso") && i + 1 < argc) vo.aniso = std::max(1, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--frames-ahead") && i + 1 < argc) vo.frames_ahead = std::max(1, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--dump") && i + 1 < argc) vo.dump_dir = argv[++i];
+         else if (!std::strcmp(argv[i], "--dump-every") && i + 1 < argc) vo.dump_every = std::max(1, std::atoi(argv[++i]));

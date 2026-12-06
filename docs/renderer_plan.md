@@ -12,7 +12,36 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
   41 programs and an identical-looking title frame (**title only**: menus, a match and the HUD
   were not checked on the split build). Not exercised by that boot: EFB/copy
   read-back (the game made 0 peeks).
-* Next: R1 (b), NVRHI, glslang and SPIRV-Cross in `deps/`, then the Vulkan backend.
+* **R1 (b) Vulkan backend: running** (`src/render/video_vk.cpp`, `--renderer gl|vulkan`, GL the
+  default). It uses NVRHI 648f745 and glslang eadc336 with Vulkan-Headers v1.4.352, all fetched into
+  `deps/` (git-ignored) by `tools/get_render_deps.sh` and built by our CMake when present.
+  * **Builds with MinGW g++ 16.1**, so the MSVC fallback is not needed for Vulkan.
+  * NVRHI's **D3D12 backend does not build with MinGW** [V]. mingw-w64's `d3d12.h` declares
+    methods that return structs, such as `GetCPUDescriptorHandleForHeapStart` and
+    `GetResourceAllocationInfo`, in a form NVRHI's calls do not match, and `pix.h` is absent.
+    D3D12 therefore needs either the MSVC DLL route (§1.4) or DirectX-Headers' MinGW support. Deferred.
+  * Shaders: wiikit's generated GLSL is rewritten in place:
+    * The XF memory and the fragment uniforms move to a host-visible ring buffer. It is read as
+      storage buffers and indexed by push constants.
+    * `sampler2D` becomes separate `texture2D` + `sampler` objects, because NVRHI has no combined
+      image samplers.
+    * Varyings get explicit locations. glslang's auto-mapped locations made the AMD driver crash
+      in `vkCreateGraphicsPipelines`.
+    * Shaders are compiled by glslang and cached as `*.vk.spv` in the shader cache.
+  * Known gaps:
+    * Logic ops are drawn as a copy, because NVRHI has none.
+    * The GX texture LOD clamp (min/max LOD) is not applied.
+    * The shader-list warm-up is not done; the SPIR-V cache covers the second run.
+    * **Front-face winding is set by an unexplained rule.** Triangles and quads need
+      counter-clockwise front faces, strips and fans clockwise. This was found by flipping each
+      class on the title screen's Star Destroyer and planet. Find the cause before D3D12.
+* **R2 (Vulkan only):**
+  * `--scale N` (integer render scale, as GL).
+  * `--msaa N`: a multisampled EFB, resolved before every EFB copy and read-back. The depth copy
+    takes sample 0.
+  * `--aniso N` on GX's linear-mip-linear samplers.
+  * Fractional render scale is not done. EFB copies and their coordinates use the integer scale
+    throughout.
 
 ## 1. Decision
 
@@ -235,6 +264,19 @@ Dolphin naming, verified against Aurora's MIT implementation (`texture_replaceme
 | **R3** depth, MV, jitter, FSR 2/3 | §3, `VC_XFPREV`, `VC_PASS`, hooks 803E2784/803E5E64, FidelityFX SDK 2.x upscaler (FSR 3.1 path, MIT) on VK + D3D12 | A debug view of MV and depth. FSR quality mode at 1440p from 960p with stable static geometry and no ghosting on troopers |
 | **R4** HD textures | §5 | A Dolphin-format pack for one texture loads. Dump mode round-trips |
 | **R5** FSR4 / DLSS / XeSS | Same inputs through native handles. Licence check first: FSR4 signed DLLs (SDK terms), DLSS SDK licence, XeSS License.pdf. Ship only user-installed DLLs if redistribution is not allowed | Each behind a runtime check, off by default |
+
+## 6a. Port 0.4.3 rendering backlog (`docs/backlog_from_port_0.4.3.md` R1–R4) on our GX path
+
+None of the four items has been seen on our path yet. Our scripted match reaches ground maps only
+(Dathomir and Hoth so far), with no starfighters, no flight to the map's edge and no idle engines,
+so each still needs a scene. What follows is what the GX path tells us before that:
+
+| # | Item | Expectation on our path | How to check |
+|---|---|---|---|
+| R1 | Starfighter engine flames freeze (the effect's bounds don't follow the engine) | **Likely present.** The bounds and the particle life are game logic (the CPU particle builder 803E775C feeds the FIFO), so any renderer shows the same thing. It is a fix for the fixes lane, not the renderer | A space map, or a vehicle on a ground map: watch an engine trail while it turns |
+| R2 | Faceted shading in shadows and AO on characters | **Likely absent.** GX lights per vertex with the normals from the normal matrix (`gxshader.cpp`: `nrm` from XF 0x400), interpolated across the triangle. There is no per-triangle facing anywhere. The Wii's "AO" is baked vertex colour | A close character frame under GL and Vulkan |
+| R3 | The map's square edge shows on open planets | **Likely present.** The edge fog is the game's per-camera fog (BP 0xEE-0xF2 and the range table), which we draw as the Wii does. A thicker fog towards the edge is a game-side change (fog far distance or density near the bounds), or a renderer option on the fog constants | Fly to the edge on an open planet (Tatooine) |
+| R4 | Idle-engine heat haze shows as grey cards | **Unknown; probably absent.** On the Wii the haze is the indirect-texture distortion pass (803FEF14: an EFB copy, sampled with offsets). We emulate EFB copies and indirect textures in both backends. Grey cards would mean the copy or the indirect stage is wrong | A parked vehicle with its engines on |
 
 ## 7. Risks
 
