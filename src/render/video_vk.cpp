@@ -113,7 +113,18 @@ std::unordered_map<SetKey, nvrhi::BindingSetHandle, SetKeyHash> sets;
 
 nvrhi::ShaderHandle fs_vs, copy_fs, clear_fs, present_vs, present_fs;
 std::unordered_map<uint64_t, nvrhi::GraphicsPipelineHandle> util_pipes;   // copy, clear, present by (kind, format, mask)
-bool logic_op_told = false;
+bool logic_op_told = false, has_logic_op = false;
+// the last draw's binding set, while no other command has been recorded since: a draw with the same set
+// needs no barriers (NVRHI's automatic ones cost more than the draw)
+nvrhi::IBindingSet* last_draw_set = nullptr;
+// Whether a register the last draw's program (gx_shader_regs: BP and XF registers) or its textures and
+// samplers depend on has been written since: when not, the draw takes the last ones without the lookups
+bool prog_dirty = true, set_dirty = true;
+inline bool bp_shapes_program(uint32_t r) {
+    return r == 0x00 || (r >= 0x10 && r <= 0x2F) || r == 0x42 || (r >= 0xC0 && r <= 0xDF) || r == 0xE8 || r == 0xF1 ||
+           r == 0xF3 || (r >= 0xF6 && r <= 0xFD);
+}
+inline bool bp_shapes_set(uint32_t r) { return r == 0x00 || (r >= 0x27 && r <= 0x2F) || (r >= 0x80 && r <= 0x87) || (r >= 0xA0 && r <= 0xA7); }
 
 template <class T> T rd(const uint8_t*& p) { T v; std::memcpy(&v, p, sizeof v); p += sizeof v; return v; }
 float fx(uint32_t a) { return xff(xf, a); }
@@ -199,7 +210,39 @@ std::string cache_path(uint64_t h) {
     return opt.shader_cache + name;
 }
 
+Prog* program_for_key(uint8_t vflags);
+// the programs again, by a hash of gx_shader_regs (checked against the registers): no key string per draw
+struct ProgByRegs { std::vector<uint64_t> regs; Prog* p; };
+std::unordered_map<uint64_t, ProgByRegs> programs_by_regs;
+Prog* program_for_regs(uint8_t vflags) {
+    GxShaderReg r[GX_SHADER_REGS_MAX];
+    int n = gx_shader_regs(bp, xf, vflags, r);
+    uint64_t packed[GX_SHADER_REGS_MAX], h = 1469598103934665603ull;
+    for (int i = 0; i < n; ++i) {
+        packed[i] = (uint64_t)(uint8_t)r[i].space << 48 | (uint64_t)r[i].addr << 32 | r[i].value;
+        h = (h ^ packed[i]) * 1099511628211ull;
+        h ^= h >> 29;
+    }
+    auto it = programs_by_regs.find(h);
+    if (it != programs_by_regs.end() && it->second.regs.size() == (size_t)n && !std::memcmp(it->second.regs.data(), packed, 8 * (size_t)n))
+        return it->second.p;
+    Prog* p = program_for_key(vflags);
+    if (it == programs_by_regs.end()) programs_by_regs.emplace(h, ProgByRegs{std::vector<uint64_t>(packed, packed + n), p});
+    return p;
+}
+
 Prog* program_for(uint8_t vflags) {
+    static Prog* last = nullptr;
+    static int last_vflags = -1;
+    if (prog_dirty || vflags != last_vflags) {
+        last = program_for_regs(vflags);
+        last_vflags = vflags;
+        prog_dirty = false;
+    }
+    return last;
+}
+
+Prog* program_for_key(uint8_t vflags) {
     std::string key = gx_shader_key(bp, xf, vflags);
     if (auto it = programs.find(key); it != programs.end()) return it->second;
     std::string vs, fs;
@@ -305,6 +348,7 @@ std::string vk_copy_fs(bool ms_depth) {
 
 // ---- the ring -----------------------------------------------------------------------------------
 void submit() {
+    last_draw_set = nullptr;
     cl->close();
     vk::MappedMemoryRange r(ring_mem, 0, VK_WHOLE_SIZE);
     (void)vdev.flushMappedMemoryRanges(1, &r);
@@ -349,12 +393,10 @@ nvrhi::SamplerHandle sampler_for(uint32_t m0, uint32_t m1) {
     uint32_t mf = m0 >> 5 & 7;
     nvrhi::SamplerDesc d;
     d.setAddressU(wrap[m0 & 3]).setAddressV(wrap[m0 >> 2 & 3]).setMagFilter(m0 >> 4 & 1).setMinFilter(mf >= 4)
-        .setMipFilter(mf == 2 || mf == 6).setMipBias((float)(int8_t)(m0 >> 9 & 0xFF) / 32.0f);
+        .setMipFilter(mf == 2 || mf == 6).setMipBias((float)(int8_t)(m0 >> 9 & 0xFF) / 32.0f)
+        .setLodRange((float)(m1 & 0xFF) / 16.0f, (float)(m1 >> 8 & 0xFF) / 16.0f);
     if (mf == 6 && opt.aniso > 1) d.setMaxAnisotropy((float)std::min(opt.aniso, 16));
     nvrhi::SamplerHandle s = dev->createSampler(d);
-    // shortcut: NVRHI's SamplerDesc has no LOD clamp; GX's min/max LOD (m1) is not applied, as GL's is. Mip
-    // levels the game set but did not upload are absent anyway (TEXUP sends only what is in memory).
-    (void)m1;
     samplers.emplace(k, s);
     return s;
 }
@@ -371,6 +413,9 @@ nvrhi::ITexture* map_texture(int m) {
 }
 
 nvrhi::BindingSetHandle draw_set() {
+    static nvrhi::BindingSetHandle last;
+    if (!set_dirty && last) return last;
+    set_dirty = false;
     SetKey k{};
     uint32_t used = used_maps(bp);
     for (int m = 0; m < 8; ++m) {
@@ -383,8 +428,8 @@ nvrhi::BindingSetHandle draw_set() {
             k.s[m] = point_sampler;
         }
     }
-    if (auto it = sets.find(k); it != sets.end()) return it->second;
-    if (sets.size() > 4096) sets.clear();
+    if (auto it = sets.find(k); it != sets.end()) return last = it->second;
+    if (sets.size() > 4096) { sets.clear(); last_draw_set = nullptr; }
     nvrhi::BindingSetDesc d;
     for (uint32_t m = 0; m < 8; ++m) {
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(m, k.t[m]));
@@ -395,7 +440,7 @@ nvrhi::BindingSetHandle draw_set() {
     d.addItem(nvrhi::BindingSetItem::PushConstants(0, 8));
     nvrhi::BindingSetHandle s = dev->createBindingSet(d, draw_layout);
     sets.emplace(k, s);
-    return s;
+    return last = s;
 }
 
 nvrhi::FramebufferHandle fb_for(Tex& t) {
@@ -403,13 +448,30 @@ nvrhi::FramebufferHandle fb_for(Tex& t) {
     return t.fb;
 }
 
+// Textures an address no longer uses, by size, for the next one of that size: games copy the EFB to one
+// address at alternating sizes, and making a texture each time (dropping the binding sets with it) cost
+// more than the copies themselves. Kept alive here, so the binding-set cache's pointers stay valid.
+std::unordered_multimap<uint64_t, Tex> tex_pool;
+uint64_t pool_key(int w, int h, int levels, bool target) { return (uint64_t)w << 40 | (uint64_t)h << 16 | (uint64_t)levels << 1 | target; }
+
 void ensure_tex(Tex& t, int w, int h, int levels, bool target, const char* name) {
     if (t.t && t.w == w && t.h == h && t.levels == levels) return;
+    set_dirty = true;
+    if (t.t) tex_pool.emplace(pool_key(t.w, t.h, t.levels, t.t->getDesc().isRenderTarget), std::move(t));
+    if (auto it = tex_pool.find(pool_key(w, h, levels, target)); it != tex_pool.end()) {
+        t = std::move(it->second);
+        tex_pool.erase(it);
+        return;
+    }
+    if (tex_pool.size() > 256) {                      // freed: their pointers may come back, so the sets go too
+        tex_pool.clear();
+        sets.clear();
+        last_draw_set = nullptr;
+    }
     nvrhi::TextureDesc d;
     d.setWidth(w).setHeight(h).setMipLevels(levels).setFormat(nvrhi::Format::RGBA8_UNORM).setDebugName(name)
         .setIsRenderTarget(target).enableAutomaticStateTracking(nvrhi::ResourceStates::ShaderResource);
     t = Tex{dev->createTexture(d), w, h, levels, nullptr};
-    sets.clear();                                     // the old texture may be in a cached binding set
 }
 
 // util pipelines: kind 0 copy (fmt: target), 1 clear (mask bits), 2 present (fmt)
@@ -447,6 +509,7 @@ nvrhi::BindingSetHandle copy_set() {
 
 // the EFB copy shader into fb (a target of tw x th), from (x, y) at scale
 void copy_pass(nvrhi::IFramebuffer* fb, int tw, int th, int x, int y, int half, int fmt, int from_depth, int intensity, int alpha) {
+    last_draw_set = nullptr;
     nvrhi::GraphicsState st;
     st.setPipeline(util_pipe(0, fb, 0)).setFramebuffer(fb).addBindingSet(copy_set());
     st.viewport.addViewportAndScissorRect(nvrhi::Viewport((float)tw, (float)th));
@@ -461,6 +524,7 @@ void efb_clear(int x, int y, int w, int h) {
     bool has_alpha = (bp[0x43] & 7) == 1;
     bool cu = bp[0x41] >> 3 & 1, au = bp[0x41] >> 4 & 1, zu = bp[0x40] >> 4 & 1;
     if (!cu && !au && !zu) return;
+    last_draw_set = nullptr;
     uint32_t mask = (cu ? 7u : 0u) | ((au || !has_alpha) ? 8u : 0u) | (zu ? 16u : 0u);
     nvrhi::GraphicsState st;
     st.setPipeline(util_pipe(1, efb_fb, mask)).setFramebuffer(efb_fb).addBindingSet(copy_set());
@@ -477,12 +541,16 @@ void efb_clear(int x, int y, int w, int h) {
 
 // the multisampled EFB into efb_col, once per run of draws, before anything reads it
 void efb_resolve() {
-    if (msaa > 1 && !efb_resolved) cl->resolveTexture(efb_col, nvrhi::AllSubresources, efb_draw, nvrhi::AllSubresources);
+    if (msaa > 1 && !efb_resolved) {
+        cl->resolveTexture(efb_col, nvrhi::AllSubresources, efb_draw, nvrhi::AllSubresources);
+        last_draw_set = nullptr;
+    }
     efb_resolved = true;
 }
 
 void efb_copy(uint32_t v) {
     efb_resolve();
+    last_draw_set = nullptr;
     int x = (int)(bp[0x49] & 0x3FF), y = (int)(bp[0x49] >> 10 & 0x3FF);
     int w = (int)(bp[0x4A] & 0x3FF) + 1, h = (int)(bp[0x4A] >> 10 & 0x3FF) + 1;
     uint32_t dest = (bp[0x4B] & 0xFFFFFF) << 5;
@@ -509,6 +577,10 @@ void efb_copy(uint32_t v) {
 
 void bp_set(uint32_t v) {
     uint32_t reg = v >> 24, val = v & 0xFFFFFF;
+    if (bp[reg] != val) {                                   // games write the same values again, draw after draw
+        if (bp_shapes_program(reg)) prog_dirty = true;
+        if (bp_shapes_set(reg)) set_dirty = true;
+    }
     bp[reg] = val;
     if (reg >= 0xE0 && reg < 0xE8) {
         int32_t* r = (val >> 23 & 1) ? tev_konst[(reg - 0xE0) / 2] : tev_reg[(reg - 0xE0) / 2];
@@ -561,10 +633,13 @@ nvrhi::GraphicsPipelineHandle draw_pipe(Prog* p, uint8_t prim, bool tri, uint32_
             F sf = src[cm >> 8 & 7], df = dst[cm >> 5 & 7];
             bt.setSrcBlend(sf).setDestBlend(df).setSrcBlendAlpha(sf).setDestBlendAlpha(df);
         }
-    } else if ((cm >> 1 & 1) && !logic_op_told) {
-        // shortcut: NVRHI has no logic op; drawn as a plain copy. Add it (VK logicOp) if a game's output needs it.
-        rt_log("vulkan: logic op %u drawn as copy (not supported yet)", cm >> 12 & 15);
-        logic_op_told = true;
+    } else if (cm >> 1 & 1) {
+        // GX's logic ops are numbered as VkLogicOp; without the device feature, drawn as a copy
+        if (has_logic_op) d.renderState.blendState.setLogicOp(true, (uint8_t)(cm >> 12 & 15));
+        else if (!logic_op_told) {
+            rt_log("vulkan: logic op %u drawn as copy (the GPU has none)", cm >> 12 & 15);
+            logic_op_told = true;
+        }
     }
     nvrhi::GraphicsPipelineHandle pp = dev->createGraphicsPipeline(d, efb_fb);
     pipelines.emplace(k, pp);
@@ -612,7 +687,8 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
         ps_last = u;
         ps_valid = true;
     }
-    size_t voff = ring_alloc(bytes, 4);
+    size_t voff = ring_alloc(bytes, sizeof(GVtx));
+    uint32_t base = (uint32_t)(voff / sizeof(GVtx));
     uint32_t at = 0;
     static std::vector<uint32_t> counts;
     counts.clear();
@@ -625,17 +701,28 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
     }
 
     nvrhi::GraphicsState st;
-    st.setPipeline(draw_pipe(p, prim, tri, cull)).setFramebuffer(efb_fb).addBindingSet(draw_set());
+    nvrhi::IBindingSet* set = draw_set();
+    st.setPipeline(draw_pipe(p, prim, tri, cull)).setFramebuffer(efb_fb).addBindingSet(set);
     st.viewport.addViewport(nvrhi::Viewport(vx, vx + 2 * wd * (float)S, vy + 2 * ht * (float)S, vy, 0.0f, 1.0f));
     st.viewport.addScissorRect(nvrhi::Rect(sx0 * S, sx1 * S, sy0 * S, sy1 * S));
-    st.addVertexBuffer(nvrhi::VertexBufferBinding().setBuffer(ring).setSlot(0).setOffset(voff));
+    st.addVertexBuffer(nvrhi::VertexBufferBinding().setBuffer(ring).setSlot(0));
     bool quads = prim == 0x80 || prim == 0x88;
     if (quads) st.setIndexBuffer(nvrhi::IndexBufferBinding().setBuffer(quad_ibo).setFormat(nvrhi::Format::R32_UINT));
+    bool same = set == last_draw_set, after_draw = last_draw_set != nullptr;
+    if (same) cl->setEnableAutomaticBarriers(false);
     cl->setGraphicsState(st);
+    if (same) cl->setEnableAutomaticBarriers(true);
+    last_draw_set = set;
     efb_resolved = false;
-    uint32_t pc[2] = {xf_base, ps_index};
-    cl->setPushConstants(pc, sizeof pc);
-    at = 0;
+    // push constants last as long as draws follow draws (one layout); anything else in between, pushed again
+    static uint64_t last_pc;
+    uint64_t pcv = (uint64_t)ps_index << 32 | xf_base;
+    if (!after_draw || pcv != last_pc) {
+        uint32_t pc[2] = {xf_base, ps_index};
+        cl->setPushConstants(pc, sizeof pc);
+        last_pc = pcv;
+    }
+    at = base;
     for (uint32_t k : counts) {
         if (quads) cl->drawIndexed(nvrhi::DrawArguments().setVertexCount(k / 4 * 6).setStartVertexLocation(at));
         else cl->draw(nvrhi::DrawArguments().setVertexCount(k).setStartVertexLocation(at));
@@ -651,6 +738,7 @@ void exec(const std::vector<uint8_t>& data) {
         case VC_BP: bp_set(rd<uint32_t>(p)); break;
         case VC_XF: {
             uint16_t a = rd<uint16_t>(p), n = rd<uint16_t>(p);
+            if (a + n > 0x1000 && std::memcmp(&xf[a], p, 4u * n)) prog_dirty = true;
             std::memcpy(&xf[a], p, 4u * n);
             p += 4u * n;
             xf_dirty = true;
@@ -672,16 +760,18 @@ void exec(const std::vector<uint8_t>& data) {
             int w = rd<uint16_t>(p), h = rd<uint16_t>(p), levels = rd<uint8_t>(p);
             Tex& t = texs[id];
             ensure_tex(t, w, h, levels, false, "gx texture");
+            last_draw_set = nullptr;
             for (int l = 0; l < levels; ++l) {
                 int lw = std::max(1, w >> l), lh = std::max(1, h >> l);
                 cl->writeTexture(t.t, 0, l, p, (size_t)lw * 4);
                 p += (size_t)lw * lh * 4;
             }
             map_src[m] = id;
+            set_dirty = true;
             break;
         }
-        case VC_TEXBIND: { uint8_t m = rd<uint8_t>(p); map_src[m] = rd<uint32_t>(p); break; }
-        case VC_TEXEFB: { uint8_t m = rd<uint8_t>(p); map_src[m] = 1ull << 32 | rd<uint32_t>(p); break; }
+        case VC_TEXBIND: { uint8_t m = rd<uint8_t>(p); map_src[m] = rd<uint32_t>(p); set_dirty = true; break; }
+        case VC_TEXEFB: { uint8_t m = rd<uint8_t>(p); map_src[m] = 1ull << 32 | rd<uint32_t>(p); set_dirty = true; break; }
         case VC_FRAME: break;
         case VC_DRAWDONE: gx_draw_done_reached(); break;
         default: rt_die("vulkan: bad record byte %02X", p[-1]);
@@ -695,6 +785,7 @@ std::vector<uint8_t> read_texture(nvrhi::ITexture* tex, int w, int h, nvrhi::For
     nvrhi::TextureDesc d;
     d.setWidth(w).setHeight(h).setFormat(f);
     nvrhi::StagingTextureHandle st = dev->createStagingTexture(d, nvrhi::CpuAccessMode::Read);
+    last_draw_set = nullptr;
     cl->copyTexture(st, nvrhi::TextureSlice().setWidth(w).setHeight(h), tex, nvrhi::TextureSlice().setWidth(w).setHeight(h));
     submit();
     dev->waitForIdle();
@@ -797,6 +888,7 @@ void draw_picture(nvrhi::IFramebuffer* fb, nvrhi::ITexture* src, float x, float 
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(0, src)).addItem(nvrhi::BindingSetItem::Sampler(0, linear_sampler));
         set = dev->createBindingSet(d, present_layout);
     }
+    last_draw_set = nullptr;
     cl->clearTextureFloat(fb->getDesc().colorAttachments[0].texture, nvrhi::AllSubresources, nvrhi::Color(0, 0, 0, 1));
     nvrhi::GraphicsState st;
     st.setPipeline(util_pipe(2, fb, 0)).setFramebuffer(fb).addBindingSet(set);
@@ -888,7 +980,8 @@ void create_device() {
     float prio = 1.0f;
     vk::DeviceQueueCreateInfo qci({}, qfam, 1, &prio);
     vk::PhysicalDeviceFeatures f10;
-    f10.setDualSrcBlend(true).setSamplerAnisotropy(gpu.getFeatures().samplerAnisotropy).setShaderClipDistance(true);
+    f10.setDualSrcBlend(true).setSamplerAnisotropy(gpu.getFeatures().samplerAnisotropy).setShaderClipDistance(true)
+        .setLogicOp(has_logic_op = gpu.getFeatures().logicOp);
     vk::PhysicalDeviceVulkan12Features f12;
     f12.setTimelineSemaphore(true);
     vk::PhysicalDeviceVulkan13Features f13;

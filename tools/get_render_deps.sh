@@ -13,3 +13,6 @@ get() {  # dir url commit
 get nvrhi https://github.com/NVIDIA-RTX/NVRHI 648f745142a929a1a61c91799a3be1f6969bbcf8
 get glslang https://github.com/KhronosGroup/glslang eadc336415f50a628aba3a902f4aaf597931925c
 get Vulkan-Headers https://github.com/KhronosGroup/Vulkan-Headers v1.4.352
+# our NVRHI changes: the sampler LOD range and Vulkan logic ops (GX uses both)
+P=$(cd "$(dirname "$0")/.." && pwd)/patches/nvrhi-swbf3.patch
+git -C "$DEPS/nvrhi" apply --reverse --check "$P" 2>/dev/null || git -C "$DEPS/nvrhi" apply "$P"
