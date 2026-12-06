@@ -29,18 +29,24 @@ $Deps = Join-Path $Repo 'deps'
 
 function Fail($m) { Write-Host "run.ps1: $m" -ForegroundColor Red; exit 1 }
 function Step($m) { Write-Host "== $m" -ForegroundColor Cyan }
+# .NET instead of Get-FileHash / Expand-Archive: those fail to load in Windows
+# PowerShell started from another shell with pwsh's PSModulePath
+function Get-Sha256($p) {
+    $f = [IO.File]::OpenRead($p)
+    try { -join ([Security.Cryptography.SHA256]::Create().ComputeHash($f) | ForEach-Object { $_.ToString('X2') }) } finally { $f.Dispose() }
+}
 function Need($cmd, $hint) { if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) { Fail "$cmd not found: $hint" } }
 # Download $url to $out unless it is there with the right sha256.
 function Get-Pinned($url, $out, $sha) {
-    if (-not ((Test-Path $out) -and (Get-FileHash $out -Algorithm SHA256).Hash -eq $sha)) {
+    if (-not ((Test-Path $out) -and (Get-Sha256 $out) -eq $sha)) {
         Write-Host "   downloading $url"
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $out
-        $got = (Get-FileHash $out -Algorithm SHA256).Hash
+        $got = (Get-Sha256 $out)
         if ($got -ne $sha) { Remove-Item $out; Fail "sha256 mismatch for $url ($got)" }
     }
 }
 function Get-Python {
-    foreach ($v in '-3.13', '-3.12', '-3.14') { & py $v -c 'pass' 2>$null; if ($LASTEXITCODE -eq 0) { return $v } }
+    foreach ($v in '-3.13', '-3.12', '-3.14') { cmd /c "py $v -c pass 2>nul"; if ($LASTEXITCODE -eq 0) { return $v } }
     Fail 'Python 3.12+ not found (py launcher; wiikit needs PEP 701)'
 }
 
@@ -57,9 +63,10 @@ if ($Rebuild -or -not (Test-Path $Exe)) {
     git -C $Repo submodule update --init --recursive
     $patch = Join-Path $Repo 'patches\wiikit-local.patch'
     $wk = Join-Path $Repo 'third_party\wiikit'
-    git -C $wk apply --check $patch 2>$null
+    # through cmd: native stderr under ErrorActionPreference=Stop would end the script
+    cmd /c "git -C `"$wk`" apply --check `"$patch`" 2>nul"
     if ($LASTEXITCODE -eq 0) { git -C $wk apply $patch }
-    else { git -C $wk apply --reverse --check $patch 2>$null; if ($LASTEXITCODE -ne 0) { Fail 'patches\wiikit-local.patch neither applies nor is applied' } }
+    else { cmd /c "git -C `"$wk`" apply --reverse --check `"$patch`" 2>nul"; if ($LASTEXITCODE -ne 0) { Fail 'patches\wiikit-local.patch neither applies nor is applied' } }
 
     New-Item -ItemType Directory -Force $Deps | Out-Null
     $sdl = Join-Path $Deps 'SDL3-3.4.20'
@@ -68,14 +75,15 @@ if ($Rebuild -or -not (Test-Path $Exe)) {
         $zip = Join-Path $Deps 'SDL3-devel-3.4.20-mingw.zip'
         Get-Pinned 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-devel-3.4.20-mingw.zip' $zip `
             '5D321D3D2D499CFABAD3023921E4B56BBEC03558060F4E195CE626D200126442'
-        Expand-Archive $zip -DestinationPath $Deps -Force
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $Deps)
     }
     $sym = Join-Path $Deps 'guest_symbols_r2.91120a.tsv'
     Get-Pinned 'https://raw.githubusercontent.com/eaxiumnet/swbf3-revival/6992099770589cf7f6e97a0083abcb924b1c20d9/dumps/symbols/guest_symbols_r2.91120a.tsv' `
         $sym 'E7A7C0465584AEB0E373DB7819BCFABF5A3E9E8699C6BC35103473234C588287'
 
     $dol = Join-Path $Data 'sys\main.dol'
-    if ((Get-FileHash $dol -Algorithm SHA256).Hash -ne '3FE0536012DA6CC0A3E6DA240E1790EDFF4E5E05E4EB04FA883F0914FD6C9B5E') {
+    if ((Get-Sha256 $dol) -ne '3FE0536012DA6CC0A3E6DA240E1790EDFF4E5E05E4EB04FA883F0914FD6C9B5E') {
         Fail "$dol is not the r2.91120a main.dol this port targets"
     }
     Step 'recompiling main.dol (a few minutes)'
@@ -108,15 +116,19 @@ $dolphin = 'https://raw.githubusercontent.com/dolphin-emu/dolphin/a5e2a0d97307ef
     ForEach-Object { Get-Pinned "$dolphin/$($_.Key)" (Join-Path $fonts $_.Key) $_.Value }
 
 # ---- play ------------------------------------------------------------------------------------
-if (Get-Command g++ -ErrorAction SilentlyContinue) {   # the MinGW runtime DLLs (libstdc++, winpthread)
-    $env:PATH = (Split-Path -Parent (Get-Command g++).Source) + ';' + $env:PATH
-}
+$gccbin = ''   # the MinGW runtime DLLs (libstdc++, winpthread) live next to g++
+if (Get-Command g++ -ErrorAction SilentlyContinue) { $gccbin = Split-Path -Parent (Get-Command g++).Source }
 $wargs = @('extract', '--nand', 'nand', '--fonts', 'fonts', '--keys', (Join-Path $Repo 'config\keys.txt'), '--overrides', (Join-Path $Repo 'config\overrides.txt'),
            '--symbols', (Join-Path $Repo 'build\recomp\symbols.tsv'), '--window', $Window)
 if ($Fullscreen) { $wargs += '--fullscreen' }
 $wargs += $Extra
 $log = Join-Path $Run 'wiiboot.log'
+# The command line goes into run\play.cmd (also handy to start the game again)
+# and cmd does the redirection: Windows PowerShell would write the log as
+# UTF-16 and wrap the game's stderr lines as errors.
+$quoted = ($wargs | ForEach-Object { '"' + $_ + '"' }) -join ' '
+$cmdfile = Join-Path $Run 'play.cmd'
+Set-Content -Encoding Ascii $cmdfile "@cd /d `"$Run`"`r`n@set `"PATH=$gccbin;%PATH%`"`r`n@`"$Exe`" $quoted > `"$log`" 2>&1"
 Step "starting (log: $log). Controls: docs\controls.md. F11 fullscreen, Esc pause box."
-Push-Location $Run
-try { & $Exe @wargs *> $log } finally { Pop-Location }
+cmd /c "`"$cmdfile`""
 Write-Host "wiiboot exited ($LASTEXITCODE); log: $log"
