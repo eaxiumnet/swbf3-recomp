@@ -78,6 +78,22 @@ if ($Rebuild -or -not (Test-Path $Exe)) {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $Deps)
     }
+    # the Vulkan renderer's sources, pinned (as tools/get_render_deps.sh); without them the build is GL only
+    Step 'renderer sources: NVRHI, glslang, Vulkan-Headers'
+    foreach ($d in @(@('nvrhi', 'https://github.com/NVIDIA-RTX/NVRHI', '648f745142a929a1a61c91799a3be1f6969bbcf8'),
+                     @('glslang', 'https://github.com/KhronosGroup/glslang', 'eadc336415f50a628aba3a902f4aaf597931925c'),
+                     @('Vulkan-Headers', 'https://github.com/KhronosGroup/Vulkan-Headers', 'v1.4.352'))) {
+        $dir = Join-Path $Deps $d[0]
+        if (-not (Test-Path (Join-Path $dir '.git'))) { cmd /c "git clone -q $($d[1]) `"$dir`" 2>nul"; if ($LASTEXITCODE) { Fail "git clone $($d[1]) failed" } }
+        cmd /c "git -C `"$dir`" checkout -q $($d[2]) 2>nul"
+        if ($LASTEXITCODE) { cmd /c "git -C `"$dir`" fetch -q origin 2>nul"; cmd /c "git -C `"$dir`" checkout -q $($d[2]) 2>nul" }
+        if ($LASTEXITCODE) { Fail "$($d[0]): cannot check out $($d[2])" }
+    }
+    $np = Join-Path $Repo 'patches\nvrhi-swbf3.patch'
+    $nv = Join-Path $Deps 'nvrhi'
+    cmd /c "git -C `"$nv`" apply --reverse --check `"$np`" 2>nul"
+    if ($LASTEXITCODE) { cmd /c "git -C `"$nv`" apply `"$np`" 2>nul"; if ($LASTEXITCODE) { Fail 'patches\nvrhi-swbf3.patch does not apply' } }
+
     $sym = Join-Path $Deps 'guest_symbols_r2.91120a.tsv'
     Get-Pinned 'https://raw.githubusercontent.com/eaxiumnet/swbf3-revival/6992099770589cf7f6e97a0083abcb924b1c20d9/dumps/symbols/guest_symbols_r2.91120a.tsv' `
         $sym 'E7A7C0465584AEB0E373DB7819BCFABF5A3E9E8699C6BC35103473234C588287'

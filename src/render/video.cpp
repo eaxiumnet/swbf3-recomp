@@ -144,6 +144,8 @@ struct Binding { SDL_Scancode key; uint32_t mouse; uint32_t bits; bool shake; bo
 // not Remote buttons: the Remote raised, pointing up (PadState::tilt)
 constexpr uint32_t kRaisePlus = 1u << 24, kRaiseMinus = 1u << 25;
 constexpr uint32_t kWalk = 1u << 26;                // the Nunchuk's stick at half its travel
+constexpr uint32_t kTwistL = 1u << 27, kTwistR = 1u << 28;   // PadState::roll
+constexpr uint32_t kAction = 1u << 20;              // Action 1..4: kAction << 0..3 (PadState::actions)
 // the Classic's buttons (KPAD_CL_*), and its sticks pushed to the full by a key
 enum : uint32_t { CL_UP = 0x0001, CL_LEFT = 0x0002, CL_ZR = 0x0004, CL_X = 0x0008, CL_A = 0x0010,
                   CL_Y = 0x0020, CL_B = 0x0040, CL_ZL = 0x0080, CL_R = 0x0200, CL_PLUS = 0x0400,
@@ -225,7 +227,9 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
                                   {"Raise", kRaisePlus}, {"Raise Alt", kRaiseMinus},
                                   {"C", 0x4000}, {"Z", 0x2000},                  // the Nunchuk's
                                   {"Stick Up", kStick << 0}, {"Stick Down", kStick << 1},
-                                  {"Stick Left", kStick << 2}, {"Stick Right", kStick << 3}, {"Walk", kWalk}};
+                                  {"Stick Left", kStick << 2}, {"Stick Right", kStick << 3}, {"Walk", kWalk},
+                                  {"Twist Left", kTwistL}, {"Twist Right", kTwistR}, {"Action 1", kAction << 0},
+                                  {"Action 2", kAction << 1}, {"Action 3", kAction << 2}, {"Action 4", kAction << 3}};
     static const Btn cl_buttons[] = {{"A", CL_A}, {"B", CL_B}, {"X", CL_X}, {"Y", CL_Y}, {"L", CL_L}, {"R", CL_R},
                                      {"ZL", CL_ZL}, {"ZR", CL_ZR}, {"Plus", CL_PLUS}, {"Minus", CL_MINUS},
                                      {"Home", CL_HOME}, {"Up", CL_UP}, {"Down", CL_DOWN}, {"Left", CL_LEFT},
@@ -493,7 +497,9 @@ void update_pad() {
         if (p.sx && p.sy) { p.sx *= 0.7071f; p.sy *= 0.7071f; }
         if (p.buttons & kWalk) { p.sx *= 0.5f; p.sy *= 0.5f; }
     }
-    p.buttons &= ~(kRaisePlus | kRaiseMinus | kWalk | (kStick * 0xF));
+    p.roll = (p.buttons & kTwistR ? 1.0f : 0.0f) - (p.buttons & kTwistL ? 1.0f : 0.0f);
+    p.actions = (p.buttons / kAction) & 0xF;
+    p.buttons &= ~(kRaisePlus | kRaiseMinus | kWalk | kTwistL | kTwistR | (kAction * 0xF) | (kStick * 0xF));
     int ww = 0, wh = 0;
     SDL_GetWindowSize(win, &ww, &wh);                        // mouse coordinates are in window units
     if (ww > 0 && wh > 0 && (SDL_GetWindowFlags(win) & SDL_WINDOW_MOUSE_FOCUS)) {
@@ -684,17 +690,19 @@ void video_inject(uint32_t buttons, bool pointer, float x, float y) {
     inject_x = x;
     inject_y = y;
 }
-float inject_sx = 0, inject_sy = 0;
-void video_inject_stick(float sx, float sy) {
+float inject_sx = 0, inject_sy = 0, inject_roll = 0;
+void video_inject_motion(float sx, float sy, float roll) {
     std::lock_guard<std::mutex> lk(pad_mx);
     inject_sx = sx;
     inject_sy = sy;
+    inject_roll = roll;
 }
 PadState video_pad() {
     std::lock_guard<std::mutex> lk(pad_mx);
     PadState s = pad;
     s.buttons |= inject_buttons;
     if (std::hypot(inject_sx, inject_sy) > std::hypot(s.sx, s.sy)) { s.sx = inject_sx; s.sy = inject_sy; }
+    if (std::fabs(inject_roll) > std::fabs(s.roll)) s.roll = inject_roll;
     if (inject_pointer) { s.pointer = true; s.x = inject_x; s.y = inject_y; }
     return s;
 }
