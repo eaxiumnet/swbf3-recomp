@@ -12,3 +12,16 @@ hwGpuHangCheck               # logged when it would reset GX (SWBF3_GPWATCH=1)
 8018BB54                     # create_GUI_Menu_Scoreboard_BF: logged with SWBF3_FIXLOG=1
 8000772C                     # AI brain SetLabel(fmt, ...): bot probe (docs/fixes.md #5)
 800889BC                     # GC battle-result handler: one move each (docs/fixes.md W15)
+__AXOutInitDSP               # native AX (src/swbf3_audio.cpp): no DSP task to boot
+DSPSendMailToDSP             # native AX: the command list is mixed here instead of by the DSP model
+AXAcquireVoice               # SWBF3_AUDIOLOG=1: voices in use, refusals
+AXFreeVoice                  # SWBF3_AUDIOLOG=1
+AXInitSpecifyMem             # A1: the voice count (the game asks for 40)
+MIXInit                      # A1: its table is sized for the voice count
+8042653C                     # A2: the sound streams' manager init (reads the slot count from the category table)
+8042681C                     # A2: the sound streams' slot allocator (reserve, copies cap)
+8042CA64                     # A2: a sound stream's path (which streams may be refused)
+8046AEE4   # inputHW_MotionQueryA: gestures from PC actions (src/swbf3_layer.cpp)
+80468248   # inputHW_PollControllers: wraps the poll for those
+8046AF8C   # inputHW_MotionQueryB: Nunchuk rolls from PC actions
+803AAE2C   # inputButtonPressed: SWBF3_INPUTLOG

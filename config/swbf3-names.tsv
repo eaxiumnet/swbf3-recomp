@@ -2,3 +2,6 @@ addr	name	evidence
 804C4D28	WPADSetDataFormat	between WPADGetDataFormat and WPADGetInfoAsync as in the SDK; (chan, fmt): sends the report mode and stores fmt at cb+0x8B8, which WPADGetDataFormat reads
 803F1E6C	hwGpuHangCheck	(u16* last_token, double waited_s): over 0.5 s without the draw-sync token moving it resets GX and draws the crash screen (803F139C...)
 803F2110	hwWaitGpuPosition	(slot): spins until the GP read position (803F1CA8) passes the slot target set by 803F222C, calling hwGpuHangCheck
+804AC5A4	AXInitSpecifyMem	(num_voices, mem): calls OSRegisterVersion (the AX banner), then __AXAllocInit, __AXVPBInit(num, mem), __AXSPBInit, __AXAuxInit, __AXClInit, __AXOutInit(0); the sound HW init (80462280) passes 40 and a 0x7440-byte block (40 x 0x2E8)
+804B1C60	MIXInit	(mem): per-voice MIX state of 0x70 bytes for the AX voice count (804AFF48), inits each channel (804B1B70); called right after AXInitSpecifyMem with a 0x1C20-byte block
+804AFF48	AXGetMaxVoices	returns the voice count __AXVPBInit stored; MIXInit sizes its table by it
