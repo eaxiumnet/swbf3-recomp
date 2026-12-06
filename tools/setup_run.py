@@ -1,6 +1,6 @@
 """Make a wiiboot run folder from the game's read-only DATA folder.
 
-    py -3.13 tools/setup_run.py --data C:/Games/SWBF3_0112/DATA --run C:/Users/Support/Downloads/SWBF3_work/recomp/run
+    py -3.13 tools/setup_run.py --data C:/Games/SWBF3_0112/DATA --run <work>/SWBF3_work/recomp/run
 
 Copies sys/, disc/, ticket.bin, tmd.bin, cert.bin into RUN/extract (small),
 links RUN/extract/files to DATA/files (a junction: read only, wiikit opens

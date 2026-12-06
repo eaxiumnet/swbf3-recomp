@@ -103,8 +103,8 @@ build/                      (git-ignored) generated C++, CMake build trees, logs
 
 ```sh
 git submodule update --init
-py -3.13 tools/recomp_swbf3.py --dol C:/Users/Support/Downloads/SWBF3_work/recomp/main.dol \
-   --symbols C:/Users/Support/Downloads/swbf3-revival/dumps/symbols/guest_symbols_r2.91120a.tsv
+py -3.13 tools/recomp_swbf3.py --dol <work>/SWBF3_work/recomp/main.dol \
+   --symbols <work>/swbf3-revival/dumps/symbols/guest_symbols_r2.91120a.tsv
 # PATH must contain C:/ProgramData/mingw64/mingw64/bin
 cmake -S . -B build/cmake-gcc -G Ninja -DCMAKE_CXX_COMPILER=g++ \
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE=-O1

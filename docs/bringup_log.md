@@ -2,7 +2,7 @@
 
 Session 2026-12-06, 18:55 to about 19:45 (about 50 minutes of wall time, all
 on this machine). Every run is `wiiboot` from this repo's build, in
-`C:\Users\Support\Downloads\SWBF3_work\recomp\run` (git-ignored, outside the
+`<work>\SWBF3_work\recomp\run` (git-ignored, outside the
 repo), against the read-only game folder `C:\Games\SWBF3_0112\DATA` (junction,
 only read; wiikit opens disc files `"rb"` and writes only to `run\nand`,
 `run\shadercache`, `run\shaderlist.txt`).
@@ -11,18 +11,18 @@ only read; wiikit opens disc files `"rb"` and writes only to `run\nand`,
 III", the Coruscant orbit, "PRESS (A)+(B) TO START") renders at 1280x720
 (EFB x2) with the Remote and Nunchuk connected. Screenshot (not committed,
 derived from the game's assets):
-`C:\Users\Support\Downloads\SWBF3_work\recomp\screenshots\m1_press_start_2026-12-06.png`.
+`<work>\SWBF3_work\recomp\screenshots\m1_press_start_2026-12-06.png`.
 It does not happen on every run (B8 below).
 
 ## How to run
 
 ```sh
-py -3.13 tools/setup_run.py --data C:/Games/SWBF3_0112/DATA --run C:/Users/Support/Downloads/SWBF3_work/recomp/run
+py -3.13 tools/setup_run.py --data C:/Games/SWBF3_0112/DATA --run <work>/SWBF3_work/recomp/run
 # build: see DESIGN.md; SDL3 3.4.20 MinGW dev package in deps/ (git-ignored)
 cmake -S . -B build/cmake-gcc -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_CXX_FLAGS_RELEASE=-O1 -DCMAKE_PREFIX_PATH=$PWD/deps/SDL3-3.4.20/x86_64-w64-mingw32
 ninja -C build/cmake-gcc wiiboot
-cd C:/Users/Support/Downloads/SWBF3_work/recomp/run
+cd <work>/SWBF3_work/recomp/run
 rm -rf shadercache shaderlist.txt            # see B8
 <repo>/build/cmake-gcc/wiiboot.exe extract --nand nand --fonts fonts --keys keys.txt \
       --symbols <repo>/build/recomp/symbols.tsv --window 1280x720 [--dump DIR --dump-every N] [--quit-after S]
