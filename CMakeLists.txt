@@ -44,7 +44,9 @@ if(SDL3_FOUND)
   set(_rt ${WIIKIT_RUNTIME})
   add_library(wiikit_hw OBJECT ${_rt}/os.cpp ${_rt}/hw.cpp ${_rt}/gx.cpp ${_rt}/ios.cpp ${_rt}/sysconf.cpp
               ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/ax.cpp ${_rt}/audio.cpp
-              ${_rt}/video.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
+              ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp
+              # the renderer: wiikit's video.cpp split into a frontend and backends (docs/renderer_plan.md)
+              src/render/video.cpp src/render/video_gl.cpp)
   target_include_directories(wiikit_hw PUBLIC ${_rt})
   target_link_libraries(wiikit_hw PUBLIC SDL3::SDL3)
   if(NOT MSVC)

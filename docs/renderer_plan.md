@@ -3,6 +3,16 @@
 Date: 2026-12-06. Branch `renderer`. Tags as in `gx_inventory.md`: **[V]** checked in
 source or headers this session, **[U]** unverified (needs a build or a run), **[?]** open.
 
+## 0. Status
+
+* **R1 (a) done** (2026-12-06): `src/render/backend.h` (the interface), `src/render/video.cpp`
+  (the frontend: queue, window, input, pacing, dumps) and `src/render/video_gl.cpp` (wiikit's GL
+  code, moved). The build uses these instead of `third_party/wiikit/runtime/video.cpp`. Checked:
+  a boot to the title with frame dumps matches the unsplit build, with the same counts, the same
+  41 programs and an identical-looking title frame. Not exercised by that boot: EFB/copy
+  read-back (the game made 0 peeks).
+* Next: R1 (b), NVRHI, glslang and SPIRV-Cross in `deps/`, then the Vulkan backend.
+
 ## 1. Decision
 
 **Keep wiikit's FIFO decoder (`gx.cpp`), its record stream (`VC_*`, `video.h`) and its TEV/XF
