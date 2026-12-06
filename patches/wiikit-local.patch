@@ -1,0 +1,149 @@
+diff --git a/runtime/boot.cpp b/runtime/boot.cpp
+index 3941f3b..4301c35 100644
+--- a/runtime/boot.cpp
++++ b/runtime/boot.cpp
+@@ -92,20 +92,20 @@ uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
+     st32(0x8000310C, 0);                           // MEM1 arena begin
+     st32(0x80003110, fst_addr);                    // MEM1 arena end
+     st32(0x80003114, 0xDEADBEEF);
+-    st32(0x80003118, 0x04000000);                  // MEM2 physical size
+-    st32(0x8000311C, 0x04000000);                  // MEM2 simulated size
+-    st32(0x80003120, 0x93600000);                  // MEM2 end
++    st32(0x80003118, WIIKIT_MEM2_SIZE);                  // MEM2 physical size
++    st32(0x8000311C, WIIKIT_MEM2_SIZE);                  // MEM2 simulated size
++    st32(0x80003120, WIIKIT_MEM2_END - 0xA00000u);                  // MEM2 end
+     st32(0x80003124, 0x90000800);                  // MEM2 arena begin
+-    st32(0x80003128, 0x935E0000);                  // MEM2 arena end
++    st32(0x80003128, WIIKIT_MEM2_END - 0xA20000u);                  // MEM2 arena end
+     st32(0x8000312C, 0xDEADBEEF);
+-    st32(0x80003130, 0x935E0000);                  // IPC buffer
+-    st32(0x80003134, 0x93600000);
++    st32(0x80003130, WIIKIT_MEM2_END - 0xA20000u);                  // IPC buffer
++    st32(0x80003134, WIIKIT_MEM2_END - 0xA00000u);
+     st32(0x80003138, 0x00000011);                  // Hollywood revision
+     st32(0x8000313C, 0xDEADBEEF);
+     st32(0x80003140, ios_version);
+     st32(0x80003144, 0x03192009);                  // IOS build date
+-    st32(0x80003148, 0x93600000);                  // IOS reserved
+-    st32(0x8000314C, 0x93620000);
++    st32(0x80003148, WIIKIT_MEM2_END - 0xA00000u);                  // IOS reserved
++    st32(0x8000314C, WIIKIT_MEM2_END - 0x9E0000u);
+     st32(0x80003150, 0xDEADBEEF);
+     st32(0x80003154, 0xDEADBEEF);
+     st32(0x80003158, 0x0000FF16);                  // DDR vendor
+diff --git a/runtime/core.cpp b/runtime/core.cpp
+index d0baebf..3ace49f 100644
+--- a/runtime/core.cpp
++++ b/runtime/core.cpp
+@@ -1,6 +1,7 @@
+ // wiikit runtime — the part every build shares: guest memory pointer, the
+ // address -> function dispatch, hooks, the address space above 0xC0000000,
+ // symbol names and crash reports.
++#include "mem.h"
+ #include "rt.h"
+ #include <algorithm>
+ #include <chrono>
+@@ -234,9 +235,9 @@ void rt_log(const char* fmt, ...) {
+ void rt_backtrace(const PPCContext& c, FILE* out, int max) {
+     std::fprintf(out, "  lr  %08X  %s\n", c.lr, rt_name(c.lr).c_str());
+     uint32_t sp = c.r[1];
+-    for (int i = 0; i < max && sp >= 0x80000000u && sp < 0x94000000u; ++i) {
++    for (int i = 0; i < max && sp >= 0x80000000u && sp < WIIKIT_MEM2_END; ++i) {
+         uint32_t next = ld32(sp);
+-        if (next <= sp || next >= 0x94000000u) break;
++        if (next <= sp || next >= WIIKIT_MEM2_END) break;
+         uint32_t lr = ld32(next + 4);
+         std::fprintf(out, "  %08X  %s\n", lr, rt_name(lr).c_str());
+         sp = next;
+diff --git a/runtime/disc.cpp b/runtime/disc.cpp
+index 356b1e4..5ae4cf2 100644
+--- a/runtime/disc.cpp
++++ b/runtime/disc.cpp
+@@ -65,7 +65,13 @@ void walk(const std::string& root) {
+         while (i >= stack.back().first) stack.pop_back();
+         std::string name = names + (be32(e) & 0xFFFFFF);
+         if (e[0]) stack.push_back({be32(e + 8), stack.back().second + name + "/"});
+-        else add((uint64_t)be32(e + 4) << g_shift, root + "/files/" + stack.back().second + name, be32(e + 8));   // opened when read
++        else {
++            // a port's overlay (root/overlay/files/...) takes the place of a disc file
++            std::string rel = stack.back().second + name, over = root + "/overlay/files/" + rel;
++            FILE* o = std::fopen(over.c_str(), "rb");
++            if (o) std::fclose(o);
++            add((uint64_t)be32(e + 4) << g_shift, o ? over : root + "/files/" + rel, be32(e + 8));   // opened when read
++        }
+     }
+ }
+ 
+@@ -97,6 +103,12 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
+     for (; it != g_regions.end() && it->off < off + n; ++it) {
+         uint64_t a = std::max(off, it->off), b = std::min(off + n, it->off + it->size);
+         if (a >= b) continue;
++        // the C runtime opens about 500 streams at most (MSVCRT): a game that reads
++        // thousands of loose files gets NULL past them, read as zeros. Keep few open.
++        if (g_files.size() >= 256 && !g_files.count(it->path)) {
++            for (auto& [p, h] : g_files) if (h) std::fclose(h);
++            g_files.clear();
++        }
+         FILE*& f = g_files[it->path];
+         // WIIKIT_DISCLOG=1: each file when first read; =all: every read
+         static const char* log = std::getenv("WIIKIT_DISCLOG");
+@@ -106,7 +118,7 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
+             if (log && std::strcmp(log, "all")) rt_log("disc: %s", it->path.c_str());
+             f = std::fopen(it->path.c_str(), "rb");
+         }
+-        if (!f) continue;
++        if (!f) { rt_log("disc: cannot open %s", it->path.c_str()); continue; }
+         _fseeki64(f, (int64_t)(a - it->off), SEEK_SET);
+         size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
+         (void)got;
+diff --git a/runtime/gx.cpp b/runtime/gx.cpp
+index f3b4379..225ff52 100644
+--- a/runtime/gx.cpp
++++ b/runtime/gx.cpp
+@@ -21,6 +21,7 @@
+ // through the arrays, textures decoded to RGBA through TMEM's palettes and
+ // cached by content, and EFB copies remembered by address so that a texture
+ // read from there is the copy, kept on the host GPU.
++#include "mem.h"
+ #include "rt.h"
+ #include <atomic>
+ #include <chrono>
+@@ -109,7 +110,7 @@ void warn_once(const char* what, uint32_t v) {
+ 
+ // guest physical range [a, a + n) is in MEM1 or MEM2
+ bool mem_ok(uint32_t a, size_t n) {
+-    return (a + n <= 0x01800000u) || (a >= 0x10000000u && a + n <= 0x14000000u);
++    return (a + n <= 0x01800000u) || (a >= 0x10000000u && a + n <= 0x10000000u + (WIIKIT_MEM2_SIZE));
+ }
+ 
+ // ---- the record ------------------------------------------------------------------------------
+diff --git a/runtime/mem.cpp b/runtime/mem.cpp
+index c164101..480b72e 100644
+--- a/runtime/mem.cpp
++++ b/runtime/mem.cpp
+@@ -14,7 +14,7 @@
+ struct Region { uint32_t base, size; };
+ static const Region kRegions[] = {
+     {0x80000000u, 0x01800000u},   // MEM1, 24 MiB
+-    {0x90000000u, 0x04000000u},   // MEM2, 64 MiB
++    {0x90000000u, WIIKIT_MEM2_SIZE},   // MEM2, 64 MiB unless the port asks for more
+     {0xE0000000u, 0x00004000u},   // the locked half of the L1 data cache, 16 KiB
+ };
+ 
+diff --git a/runtime/mem.h b/runtime/mem.h
+index c544428..e2e8d05 100644
+--- a/runtime/mem.h
++++ b/runtime/mem.h
+@@ -8,6 +8,12 @@
+ // 16 KiB) usable. The uncached mirrors at 0xC0000000 and 0xD0000000 are
+ // folded onto them by ppc_io_*. Returns false on failure.
+ bool mem_init();
++// MEM2's size: 64 MiB on the console; a port may build with more (a debug
++// kit's 128 MiB, or a PC port's 256 MiB) and the OS globals report it.
++#ifndef WIIKIT_MEM2_SIZE
++#define WIIKIT_MEM2_SIZE 0x04000000u
++#endif
++#define WIIKIT_MEM2_END (0x90000000u + (uint32_t)(WIIKIT_MEM2_SIZE))
+ // Load a DOL's text and data sections at their addresses and clear its bss.
+ // Returns the entry point, or 0 on failure.
+ uint32_t mem_load_dol(const char* path);

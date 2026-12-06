@@ -158,9 +158,16 @@ def main():
         print(f"warning: main.dol sha256 {sha} is not r2.91120a's {DOL_SHA256[:8]}...")
 
     img = Image(a.dol)
+    renames = {}
+    names_path = os.path.join(ROOT, "config", "swbf3-names.tsv")
+    if os.path.exists(names_path):
+        for line in open(names_path, encoding="utf-8").read().splitlines()[1:]:
+            p = line.split("	")
+            if len(p) >= 2 and p[0].strip():
+                renames[int(p[0], 16)] = p[1]
     stats = {"mode": a.mode, "dol_sha256": sha}
     if a.mode in ("sized", "hybrid"):
-        syms = load_sized(a.symbols)
+        syms = [(ad, sz, renames.get(ad, n)) for ad, sz, n in load_sized(a.symbols)]
         if a.mode == "hybrid":
             syms, stats["discovery_splits"] = split_by_discovery(img, syms)
         stats.update(symbolise_sized(img, syms))

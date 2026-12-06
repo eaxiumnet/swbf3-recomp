@@ -4,6 +4,25 @@ Target: Star Wars Battlefront III, Wii, build r2.91120a, `main.dol`
 (sha256 `3fe0536012da6cc0a3e6da240e1790edff4e5e05e4eb04fa883f0914fd6c9b5e`,
 7,585,792 bytes, entry `800060A4`). Date: 2026-12-06.
 
+## 0. Status update: M1 reached (2026-12-06, same day)
+
+`wiiboot` boots `main.dol` from `__start` through the SDK, the FRD engine's
+init, ~2,000 file loads and the frontend loading screen to the **title screen
+("PRESS (A)+(B) TO START")**, rendered by wiikit's OpenGL 4.5 renderer at
+1280x720 with the Remote + Nunchuk connected. Not on every run: an
+intermittent hang on the loading screen before it (B8). Full log, blockers,
+fixes and success rate: [docs/bringup_log.md](docs/bringup_log.md).
+
+What M1 added: SDL3 3.4.20 (deps/, git-ignored), `src/swbf3_layer.cpp` (KPADStatus
+0x84, Nunchuk, 3 WPAD/KPAD stubs, debug logs), `config/swbf3-names.tsv`
+(`WPADSetDataFormat`), `tools/setup_run.py` + `tools/make_fst.py` (run folder
+from the read-only DATA, FST of the 62k loose files), and
+`patches/wiikit-local.patch` (MEM2 size macro, disc overlay, open-file cap).
+The patch is applied in the `third_party/wiikit` working tree; apply it with
+`git -C third_party/wiikit apply ../../patches/wiikit-local.patch` after a
+fresh clone. The overlay and file-cap parts are game-agnostic and worth
+sending upstream.
+
 ## 1. Status: M0 done
 
 `main.dol` recompiles to C++ and links into one executable (`linkcheck.exe`:

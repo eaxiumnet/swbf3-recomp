@@ -1,6 +1,9 @@
 # SWBF3 (r2.91120a) hooks, read in addition to wiikit/runtime/hooks.txt.
-# One guest function name per line (names from guest_symbols_r2.91120a.tsv);
-# `@name` for a data symbol. Empty for M0: wiikit's own list already finds
-# 43 of its names in this executable (OS context switch, console, WPAD, KPADInit/Read...).
-# M1 candidates (see DESIGN.md): reset_kpad, read_kpad_stick (the 2008 KPAD's
-# internals), and any FRD engine calls that touch hardware directly.
+# One guest function name per line (names from guest_symbols_r2.91120a.tsv,
+# overridden by config/swbf3-names.tsv); bound in src/swbf3_layer.cpp.
+WPADControlLed               # (chan, flags, cb): would queue a command on a control block WPADInit never set up
+WPADSetClearDeviceCallback   # (cb): kept by WUD, which never starts
+KPADSetSensorHeight          # (chan, level): the pointer's sensor-bar height; no effect on the mouse pointer
+DVDConvertPathToEntrynum     # logged with SWBF3_DVDLOG=1 (path -> entry), then the original
+resRelocateFile              # logged with SWBF3_RESLOG=1
+fileRead                     # logged with SWBF3_RESLOG=1

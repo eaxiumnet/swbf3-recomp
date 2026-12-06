@@ -1,0 +1,117 @@
+# M1 bring-up log: boot to PRESS START
+
+Session 2026-12-06, 18:55 to about 19:45 (about 50 minutes of wall time, all
+on this machine). Every run is `wiiboot` from this repo's build, in
+`C:\Users\Support\Downloads\SWBF3_work\recomp\run` (git-ignored, outside the
+repo), against the read-only game folder `C:\Games\SWBF3_0112\DATA` (junction,
+only read; wiikit opens disc files `"rb"` and writes only to `run\nand`,
+`run\shadercache`, `run\shaderlist.txt`).
+
+**Result: PRESS START reached.** The title screen ("STAR WARS BATTLEFRONT
+III", the Coruscant orbit, "PRESS (A)+(B) TO START") renders at 1280x720
+(EFB x2) with the Remote and Nunchuk connected. Screenshot (not committed,
+derived from the game's assets):
+`C:\Users\Support\Downloads\SWBF3_work\recomp\screenshots\m1_press_start_2026-12-06.png`.
+It does not happen on every run (B8 below).
+
+## How to run
+
+```sh
+py -3.13 tools/setup_run.py --data C:/Games/SWBF3_0112/DATA --run C:/Users/Support/Downloads/SWBF3_work/recomp/run
+# build: see DESIGN.md; SDL3 3.4.20 MinGW dev package in deps/ (git-ignored)
+cmake -S . -B build/cmake-gcc -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_CXX_FLAGS_RELEASE=-O1 -DCMAKE_PREFIX_PATH=$PWD/deps/SDL3-3.4.20/x86_64-w64-mingw32
+ninja -C build/cmake-gcc wiiboot
+cd C:/Users/Support/Downloads/SWBF3_work/recomp/run
+rm -rf shadercache shaderlist.txt            # see B8
+<repo>/build/cmake-gcc/wiiboot.exe extract --nand nand --fonts fonts --keys keys.txt \
+      --symbols <repo>/build/recomp/symbols.tsv --window 1280x720 [--dump DIR --dump-every N] [--quit-after S]
+```
+
+Env switches in `src/swbf3_layer.cpp`: `SWBF3_DVDLOG=1` (every path the game
+looks up), `SWBF3_RESLOG=1` (fileRead and resource relocation),
+`SWBF3_NO_NUNCHUK=1`. wiikit's own: `WIIKIT_DISCLOG=all`, `--mmio-log`,
+`--watch SECONDS` (guest threads' stacks).
+
+## Inputs and their provenance
+
+* SDL3 3.4.20, `SDL3-devel-3.4.20-mingw.zip` from
+  https://github.com/libsdl-org/SDL/releases/tag/release-3.4.20, sha256
+  `5d321d3d2d499cfabad3023921e4b56bbec03558060f4e195ce626d200126442`
+  (matches the digest GitHub publishes), unpacked into `deps/` (git-ignored).
+  No other installer was used.
+* Disc system files: copies of `DATA\sys\*`, `DATA\disc\*`, `DATA\{ticket,tmd,cert}.bin`
+  into `run\extract`; `run\extract\files` is a junction to `DATA\files`.
+  `sys\main.dol` sha256 is `3fe05360...`, the same as our input.
+* No boot ROM fonts and no `dsp_coef.bin` (none on this machine; wiiboot logs
+  it and goes on: no OSLoadFont text, linear audio resampling).
+* MEM2: the console's 64 MiB (wiikit's default). The patch makes it a build
+  macro (`WIIKIT_MEM2_SIZE`) so 256 MiB is one define away if the game ever
+  runs out; it has not.
+
+## Blockers met and fixed, in order
+
+| # | Symptom | Cause | Fix |
+|---|---|---|---|
+| B1 | wiikit's Python is a SyntaxError on 3.11 | PEP 701 f-strings | use Python 3.13 (`py -3.13`) |
+| B2 | `wiiboot` not built | no SDL3 | SDL3 3.4.20 MinGW dev package in `deps/`, `CMAKE_PREFIX_PATH`; CMake copies `SDL3.dll` next to the exe |
+| B3 | wiiboot's defaults would write `nand/`, `shadercache/` next to the extract dir, i.e. into `C:\Games\SWBF3_0112` | wiikit takes `EXTRACT_DIR/..` for its writable folders | never point wiiboot at the game folder: run folder with copied `sys/` and a `files` junction (`tools/setup_run.py`) |
+| B4 | after the OS boot, `DVDOpen 'data/bf/settings.res' not found`, then `PPCHalt` from `engineEntry` | the game folder is the PC release's: its `*.pak` files are emptied (16 bytes) and their contents are loose files (62,042 files) that the disc FST (3,281 files) does not list | `tools/make_fst.py`: a FST of every file under `files/` (74,730 entries, synthetic offsets from 1 GiB, 32 KiB aligned); `boot.bin`'s FST size updated in the copy |
+| B5 | `assets/bf/embed_wi_v4/data/bf/mgrsetup/particlemgr.war not found` | the unpacked tree has 3 managers (particle, detailgeom, hitcontact; `.war` + `.d`) only under `gendata/` | `make_fst.py` also lists a `data/` dir's missing files from its sibling `gendata/` dir; wiikit `disc.cpp` patched to read `EXTRACT_DIR/overlay/files/<path>` first, where make_fst copies those 6 files |
+| B6 | `guest read at 00000004` in `resFileSetupFromHeader` <- `createObjectFromResFile` <- `mgrMgrCreateManager` (mapmgr) | every `fileRead` from the ~510th distinct file on returned zeros: wiikit's disc layer keeps one `FILE*` open per file and the C runtime allows about 512 streams; `fopen` failed silently | wiikit `disc.cpp` patched: close all cached handles once 256 are open, and log a failed open |
+| B7 | `WPADSetDataFormat` absent: crash in the unnamed `804C4D28` (reads WPAD's control block, which never exists because `WPADInit` is hooked) | the symbol table calls it `os::calls_OSDisableInterrupts_OSRestoreInterrupts_804C4D28` | `config/swbf3-names.tsv` names it `WPADSetDataFormat` (evidence: placement and body); wiikit's hook binds |
+| B7b | (pre-emptive, from `docs/sdk_surface.md`) `WPADControlLed`, `WPADSetClearDeviceCallback`, `KPADSetSensorHeight` unhooked | below wiikit's hooked WPAD API | `config/swbf3-hooks.txt` + `src/swbf3_layer.cpp`: return 0 / no-op |
+| B7c | KPADStatus size | Aug 2007 KPAD | `wpad_set_kpad_status_size(0x84)` (KPADRead strides by 0x84 at `804D1958`) |
+| B7d | "PLEASE RECONNECT THE NUNCHUK ATTACHMENT" over the title | the game plays Remote + Nunchuk | `wpad_set_nunchuk(true)` (default; `SWBF3_NO_NUNCHUK=1` to turn off) |
+
+Network: nothing to do for M1. `/dev/net/kd/request` and `/dev/net/kd/time`
+fail to open and the SDK prints "Failed to register network shutdown
+function. -29" etc. and goes on; `/dev/usb/kbd` fails the same way. That is
+"no network". No socket device is asked for before the title.
+
+Audio: AX runs (wiikit's DSP/AX model); output through SDL3 works but was
+not listened to. `--no-audio` makes B8 worse (below).
+
+## Open blockers
+
+* **B8: intermittent hang on the hyperspace loading screen before the title.**
+  The screen freezes (identical frames) and the log never reaches the title's
+  `Could not find string with enum STR_NET_LAN`. Counts so far: with audio
+  on, 4 of 8 runs reached the title; with `--no-audio`, 2 of 8.
+  A run that reused `shadercache/` hung too (programs loaded from disk, no
+  link stalls), so it looks timing-dependent, not data-dependent. `--watch`
+  during a hang: only 2 guest threads; the main thread is in `engineTick`
+  (render loop, `hwGetTimeSeconds`), the other is the engine's NAND request
+  thread (803E16AC), idle in `OSSleepTicks` with an empty queue. In every
+  hung sample the watch reports MSR[EE] on, `g_ppc_pending` 0, the
+  decrementer overdue by tens of thousands of ticks and an external
+  interrupt pending: an interrupt that is due but not being delivered to the
+  thread that runs. So the frontend loader waits for an event that never
+  comes. Leads, in order:
+  (1) an alarm/decrementer or AI/DSP interrupt edge lost (wiikit delivers
+  interrupts only at loop back-edges and `mtmsr`), (2) a DVD/IPC async
+  reply racing the game's own `OSSleepThread`, (3) the missing
+  `dgeom_wi_v10/bg/frontend/frontend_bg2_dgloc/dgeom.war` (missing in every
+  run, also the good ones). Next step: `--watch` at 10 s intervals and a
+  trace of `OSWakeupThread`/`OSSleepThread` and the DVD callbacks in a hung
+  run vs a good run.
+* **B9: `[ART] No lights setup`** is drawn top-right: a debug string from the
+  game for a scene without lights. Probably the frontend scene's lights live
+  in a file the unpacked tree lacks (see B5 and the missing `dgeom.war`), or
+  are loaded by a path the loose layout serves differently. Cosmetic for M1.
+* **B10: no boot ROM fonts / `dsp_coef.bin`.** Not needed so far.
+* **B11: input not yet exercised.** The title shows the Remote's pointer;
+  pressing A+B (mouse buttons) to go to the menus is M2's first task.
+
+## Boot success rate
+
+Each run 50-60 s, fresh `shadercache/`, logs in `run\*.log`. "Title" = the
+log reaches the title's `STR_NET_LAN` line and the frame dump shows PRESS START.
+
+| Set-up | Runs | Title |
+|---|---|---|
+| audio on (rr3-rr10; rr3/rr4 without Nunchuk) | 8 | 4 (rr3, rr4, rr5, rr8) |
+| `--no-audio` (run12-run17, rr1, rr2; some with Nunchuk, run14 with a warm shader cache) | 8 | 2 (run12, run15) |
+
+So about half the boots reach the title with audio on, a quarter without:
+B8 is the one blocker between "reached once" and "reaches every time".

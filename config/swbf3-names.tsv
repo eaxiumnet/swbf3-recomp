@@ -1,0 +1,2 @@
+addr	name	evidence
+804C4D28	WPADSetDataFormat	between WPADGetDataFormat and WPADGetInfoAsync as in the SDK; (chan, fmt): sends the report mode and stores fmt at cb+0x8B8, which WPADGetDataFormat reads

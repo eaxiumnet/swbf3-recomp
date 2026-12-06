@@ -6,9 +6,9 @@ closed PC executable. The game's PowerPC `main.dol` is translated to C++ by
 [wiikit](https://github.com/vs-sr-dev/wiikit) and linked against wiikit's
 runtime.
 
-Status: **M0 done**: all of `main.dol` recompiles to C++ and links into an
-executable (it does not run the game yet). See [DESIGN.md](DESIGN.md) for
-how, the exact counts, the gap list and the M1 plan.
+Status: **M1 reached**: the recompiled game boots to its title screen
+(PRESS START) on wiikit's runtime, not yet on every run. See
+[docs/bringup_log.md](docs/bringup_log.md) and [DESIGN.md](DESIGN.md).
 
 ## BYOG: bring your own game
 
@@ -28,8 +28,10 @@ ninja -C build/cmake-gcc                                 # -> linkcheck.exe
 ```
 
 Python 3.12+ (wiikit uses PEP 701 f-strings), CMake, Ninja, a C++20
-compiler (tested: MinGW-w64 g++ 16.1). SDL3 is needed only for `wiiboot`
-(M1).
+compiler (tested: MinGW-w64 g++ 16.1), and SDL3 for `wiiboot` (tested:
+3.4.20 MinGW dev release in `deps/`). After cloning, apply
+`patches/wiikit-local.patch` to `third_party/wiikit`. Running: see
+`docs/bringup_log.md`.
 
 ## Credits
 
@@ -43,6 +45,7 @@ compiler (tested: MinGW-w64 g++ 16.1). SDL3 is needed only for `wiiboot`
   [psprecomp](https://github.com/sp00nznet/psprecomp) (MIT): references
   for the recompiler pipeline and the oracle/trace-diff approach (ideas,
   no code copied).
+* [SDL3](https://github.com/libsdl-org/SDL) (zlib), used by wiikit's runtime.
 * luca-bv's SWBF3 Wii decompilation/recomp notes (README only) for
   confirming the wiikit route and the jump-table count.
 * Function names and sizes: the swbf3-revival project's

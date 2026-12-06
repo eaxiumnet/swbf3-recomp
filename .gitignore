@@ -11,3 +11,4 @@ gen/
 *.pak
 *.pak.*
 __pycache__/
+deps/
