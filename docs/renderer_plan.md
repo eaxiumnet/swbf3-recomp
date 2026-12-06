@@ -12,9 +12,11 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
   41 programs and an identical-looking title frame (**title only**: menus, a match and the HUD
   were not checked on the split build). Not exercised by that boot: EFB/copy
   read-back (the game made 0 peeks).
-* **R1 (b) Vulkan backend: running** (`src/render/video_vk.cpp`, `--renderer gl|vulkan`, GL the
-  default). It uses NVRHI 648f745 and glslang eadc336 with Vulkan-Headers v1.4.352, all fetched into
-  `deps/` (git-ignored) by `tools/get_render_deps.sh` and built by our CMake when present.
+* **R1 (b) Vulkan backend: the default** (`src/render/video_vk.cpp`). `--renderer gl` selects GL,
+  and GL is also used when no GPU has Vulkan 1.3 with dual-source blending (`vulkan_usable()`). It
+  uses NVRHI 648f745 and glslang eadc336 with Vulkan-Headers v1.4.352, all fetched into
+  `deps/` (git-ignored) by `tools/get_render_deps.sh` and built by our CMake when present. The script
+  also applies `patches/nvrhi-swbf3.patch`, which adds the sampler LOD range and Vulkan logic ops.
   * **Builds with MinGW g++ 16.1**, so the MSVC fallback is not needed for Vulkan.
   * NVRHI's **D3D12 backend does not build with MinGW** [V]. mingw-w64's `d3d12.h` declares
     methods that return structs, such as `GetCPUDescriptorHandleForHeapStart` and
@@ -28,10 +30,21 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
     * Varyings get explicit locations. glslang's auto-mapped locations made the AMD driver crash
       in `vkCreateGraphicsPipelines`.
     * Shaders are compiled by glslang and cached as `*.vk.spv` in the shader cache.
-  * Known gaps:
-    * Logic ops are drawn as a copy, because NVRHI has none.
-    * The GX texture LOD clamp (min/max LOD) is not applied.
-    * The shader-list warm-up is not done; the SPIR-V cache covers the second run.
+  * GX logic ops (numbered as VkLogicOp) and the texture LOD range are applied through the NVRHI
+    patch. No run so far has drawn with a logic op.
+  * Known gap: the shader-list warm-up is not done; the SPIR-V cache covers the second run.
+  * CPU cost: originally 2.8-3.0 ms a frame on the title against GL's 0.7. Measured with in-code
+    timers (a thread-suspending sampler starved the renderer), then fixed:
+    * EFB-copy textures are pooled by size. The game copies to one address at alternating sizes, so
+      a texture was created about 4 times a frame, and each creation dropped every cached binding
+      set. This was 2 ms of the 3.
+    * No automatic barriers between draws that share one binding set with no other command between
+      them.
+    * Vertices are addressed by base vertex, so the vertex-buffer binding never changes.
+    * The program and the binding set are reused while no register they depend on changes value.
+      Programs are looked up by a hash of `gx_shader_regs`, checked against the registers, instead
+      of a key string.
+    * Push constants are sent only when they change.
     * Winding: the shader no longer negates y. Instead, the viewport has a positive height (handed
       to NVRHI with minY/maxY swapped, which its D3D-style flip turns back), so rows run as in GL, and
       GL's counter-clockwise front becomes Vulkan's clockwise for every topology. The title's Star
@@ -53,14 +66,23 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
     | Vulkan | Hoth hangar | 92 | 575 | 35-44 | 3.9 |
     | Vulkan, winding fix (`match_vkw`) | (map not identified) | 66 | 555 | 60.9 | 4.0 |
 
-  * The same scene, the title screen (25 s, two runs each, same exe): both backends are held at
-    59.9 fps by the game. Renderer time is **GL 0.7-0.8 ms**, **Vulkan 2.8-3.0 ms**, and Vulkan's
-    present costs 0.6 ms against GL's 0.1 ms. GL's figure is probably only its CPU submit time,
-    because GL queues work asynchronously. Vulkan's CPU cost (pipeline/binding-set lookups,
-    per-draw state) is the first thing to profile.
-  * Twice, Vulkan drew Mustafar (Heroes vs Villains). One load stalled. In the other, the guest
-    read address 0 in `setup_file_mgr::vf11`, which is game code; there were no EFB peeks. GL has
-    not drawn Mustafar yet, so whether this depends on the renderer is [?].
+  * The same scene, the title screen (renderer ms, the mean of seconds 11-40, both backends held at
+    60 fps by the game):
+    * Before the CPU work: GL 0.7-0.8, Vulkan 2.8-3.0 (present 0.6 against 0.1).
+    * After (`renderer_tools/bench.sh`, three alternating rounds, another agent's game running on
+      the same machine): GL 0.63-0.76 + present 0.05-0.12; Vulkan 0.51-0.90 + present 0.20-0.23.
+      The renderer figures are at parity within the noise. Vulkan's present is about 0.1 ms
+      higher. GL's figure leaves out the work its driver does elsewhere.
+  * In a match (`match_o_*`, after the CPU work): Vulkan 59.3 fps, renderer 1.62 ms, present
+    0.24 ms. The GL run's numbers cover only 10 s, because the game crashed (below).
+  * Guest crashes on null addresses are not specific to Vulkan:
+    * Vulkan, on Mustafar: the guest read address 0 in `setup_file_mgr::vf11`.
+    * GL (`match_o_gl`), while loading Dathomir's Acclamator hangar: a guest write to 0x410 in
+      `CPlayerPersistantDataBF::Tick`.
+    * In all of these runs the renderer wrote nothing to guest memory (0 EFB peeks and 0
+      read-backs). It can change only the game's timing.
+    * Mustafar on GL has not been drawn: Instant Play picks the map, and the smoke path cannot
+      choose one.
   * A step on the title planet's horizon was seen in Vulkan before the winding fix. It is not
     visible in the title frame after the fix (`run_renderer/dw/`), but has not been compared side
     by side with GL [?].

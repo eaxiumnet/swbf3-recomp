@@ -35,3 +35,4 @@ struct RenderBackend {
 
 RenderBackend* render_backend_gl(const VideoOptions& opt);
 RenderBackend* render_backend_vulkan(const VideoOptions& opt);   // only with SWBF3_VULKAN
+bool vulkan_usable();                                              // only with SWBF3_VULKAN

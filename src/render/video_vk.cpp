@@ -1127,3 +1127,24 @@ RenderBackend* render_backend_vulkan(const VideoOptions& o) {
     opt = o;
     return new VkBackend;
 }
+
+// whether this machine has a GPU the Vulkan backend can use (Vulkan 1.3, dual-source blending): the
+// default renderer when it has, GL when not. Presenting is not checked (no window yet).
+bool vulkan_usable() {
+    if (!SDL_Vulkan_LoadLibrary(nullptr)) return false;
+    auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+    if (!gipa) return false;
+    bool ok = false;
+    try {
+        VULKAN_HPP_DEFAULT_DISPATCHER.init(gipa);
+        vk::ApplicationInfo app("swbf3-recomp", 1, "wiikit", 1, VK_API_VERSION_1_3);
+        vk::Instance inst = vk::createInstance(vk::InstanceCreateInfo({}, &app));
+        VULKAN_HPP_DEFAULT_DISPATCHER.init(inst);
+        for (vk::PhysicalDevice pd : inst.enumeratePhysicalDevices())
+            ok = ok || (pd.getProperties().apiVersion >= VK_API_VERSION_1_3 && pd.getFeatures().dualSrcBlend);
+        inst.destroy();
+    } catch (const std::exception&) {
+        ok = false;
+    }
+    return ok;
+}
