@@ -813,9 +813,10 @@ void video_run(const char* title) {
                 q.pop_front();
             }
             if (c.readback) {
-                std::lock_guard<std::mutex> lk(rb_mx);
+                // the vectors are the waiting caller's: read unlocked, so it keeps taking interrupts
                 if (c.copy) be->copy_read(c.copy, rb_w, rb_h, *rb_rgba);
                 else be->efb_read(*rb_argb, *rb_z);
+                std::lock_guard<std::mutex> lk(rb_mx);
                 rb_ready = true;
                 rb_cv.notify_all();
                 busy = true;

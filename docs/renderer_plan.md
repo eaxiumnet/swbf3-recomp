@@ -9,7 +9,8 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
   (the frontend: queue, window, input, pacing, dumps) and `src/render/video_gl.cpp` (wiikit's GL
   code, moved). The build uses these instead of `third_party/wiikit/runtime/video.cpp`. Checked:
   a boot to the title with frame dumps matches the unsplit build, with the same counts, the same
-  41 programs and an identical-looking title frame. Not exercised by that boot: EFB/copy
+  41 programs and an identical-looking title frame (**title only**: menus, a match and the HUD
+  were not checked on the split build). Not exercised by that boot: EFB/copy
   read-back (the game made 0 peeks).
 * Next: R1 (b), NVRHI, glslang and SPIRV-Cross in `deps/`, then the Vulkan backend.
 
@@ -28,7 +29,7 @@ Main reason: the existing decoder + generator already render this game's menus a
 |---|---|---|---|
 | **wiikit record stream + NVRHI backends (D3D12, Vulkan)** | NVRHI MIT [V `LICENSE.txt`]; deps Vulkan-Headers Apache-2.0, DirectX-Headers MIT | Keeps decoder, generator, EFB-copy tracking, shader list. NVRHI exposes native objects for upscalers: `D3D12_Device`, `D3D12_GraphicsCommandList`, `D3D12_Resource`, `VK_Device`, `VK_CommandBuffer`, `VK_Image` [V `include/nvrhi/common/resource.h` 46-65]. One code path for both APIs. | **Chosen** |
 | Aurora (encounter/aurora) | MIT [V] | It is a whole SDK replacement (OS, DVD, pad, GX API) on Dawn. It also has a FIFO/display-list command processor (`lib/gx/command_processor.cpp`, 835 lines [V]), but it decodes into Aurora's GX API state, and some indexed XF loads are logged as unimplemented [V line 272]. Adopting it means swapping a working decoder for a different one, plus Dawn. | **Rejected as a base.** Reuse its MIT `lib/gfx/texture_replacement.cpp` naming, hashing and DDS loader in R4 |
-| Dawn / WebGPU directly | BSD-3 | WGSL compiled at runtime (Tint) fits generated shaders. But WebGPU hides the native command list. FSR/DLSS/XeSS need native interop through Dawn-specific APIs and cross-queue sync [U]. Dawn does not support MinGW; Aurora uses prebuilt or MSVC builds [V `AuroraDawnProvider.cmake`]. | Rejected: R5 is hard |
+| Dawn / WebGPU directly | BSD-3 | WGSL compiled at runtime (Tint) fits generated shaders. But WebGPU hides the native command list. FSR/DLSS/XeSS need native interop through Dawn-specific APIs and cross-queue sync [U]. Dawn under MinGW is not supported as far as known [U]. Aurora gets Dawn as a prebuilt package or builds it with FetchContent [V `AuroraDependencyVersions.cmake`, `AuroraDawnProvider.cmake`]. | Rejected: R5 is hard |
 | SDL_GPU (already in deps, SDL 3.4.20) | zlib | Zero new deps, D3D12 + Vulkan. But `SDL_gpu.h` 3.4.20 has no getter for native device, command list or texture handles. Its only D3D12 properties are create-time and clear-value ones [V header lines 2376-2396, 2592-2595, 2846-2852]. FSR 2/3 could be ported as compute shaders, but FSR4, DLSS and XeSS need native handles. Runtime shaders would also need SDL_shadercross. | Rejected: blocks R5 |
 | bgfx | BSD-2 | Shaders are compiled offline (`shaderc`), and the command list is not exposed. | Rejected |
 | Hand-written raw D3D12 + raw Vulkan | n/a | Most control, but twice the code of NVRHI. | Fallback if NVRHI blocks |
@@ -36,7 +37,7 @@ Main reason: the existing decoder + generator already render this game's menus a
 ### 1.2 Which API is primary
 
 * **Vulkan is the first new backend.** It runs natively on Windows, Linux and Steam Deck. Under
-  Proton a Windows Vulkan exe goes through winevulkan (thin). D3D12 goes through vkd3d-proton
+  Proton a Windows Vulkan exe goes through winevulkan (thin) [U]. D3D12 goes through vkd3d-proton
   (LGPL, heavier, more variables). Every upscaler we target has a Vulkan path: FSR 2/3/4 (SDK
   2.x), DLSS, and XeSS 1.3+ (XeSS-FG excepted) [U for DLSS/XeSS, see `upscalers_and_apis.md`].
 * **D3D12 is the second backend.** It costs little through NVRHI. It is the default on Windows
@@ -51,8 +52,8 @@ TEV/XF programs are generated per register state, so a compiler ships with the g
 
 * Vulkan: `gxshader.cpp` GLSL, with Vulkan-GLSL tweaks (descriptor `set`/`binding`,
   `gl_VertexIndex`, clip-space Y and depth range), compiled by **glslang** to SPIR-V. glslang is
-  BSD-3/MIT-family. One file carries GPL-3 with the Bison exception, which is fine to ship;
-  keep its LICENSE.txt.
+  BSD-3/MIT-family. Reportedly one file carries GPL-3 with the Bison exception, which would be
+  fine to ship [U: read glslang's LICENSE.txt].
 * D3D12: SPIR-V → **SPIRV-Cross** (Apache-2.0) → HLSL → **D3DCompile SM 5.1**
   (`d3dcompiler_47.dll`, part of Windows), or DXC for SM 6. DXC terms and the need for
   `dxil.dll` signing are **[U]**, so start with D3DCompile.
@@ -130,8 +131,9 @@ reads guest memory. So **previous values are found guest-side and sent in the re
   GXSetArray/CP 0xA0, palette index)`. Used for anything the hook does not cover.
 * Camera: previous view `80942EB8` and projection `80942EF8`, kept per scene pass. The
   push/pop at `803E9E00`/`803E9E44` marks a second pass. Immediate-mode draws load the view
-  with `GXLoadPosMtxImm(slot 0)`. For these, prev = current matrix × (prev camera / current
-  camera), done by the hook: `prev = M × V⁻¹ × V_prev`.
+  with `GXLoadPosMtxImm(slot 0)`. GX uses column vectors (`clip = P·M·v`). A world-static
+  immediate draw has `M = V·W`, so `prev = V_prev·W = V_prev·V⁻¹·M`, computed by the hook. The
+  order matters because the matrices do not commute.
 * Particles, ribbons, glow and lightning are CPU quads in camera space. They get camera-only
   motion and are written to the **reactive mask**.
 * Cloth and morph: prev = current (zero object motion) at first. Later, keep the previous decoded
@@ -218,7 +220,7 @@ Dolphin naming, verified against Aurora's MIT implementation (`texture_replaceme
   the GPU compressed. That needs a format byte added to TEXUP) or PNG. The decode runs on a
   worker thread, and the first frame uses the original texture.
 * The `.wit` CMPR colour + CMPR alpha pair (flag 0x201) is two GX textures, so it gets two Dolphin
-  names. Dolphin packs for this game will already follow that split.
+  names, whether or not packs exist. Whether any Dolphin pack exists for this build is [?].
 * **Dump mode** (`--dump-textures`) writes `tex1_…png` for every new level-0, so packs can be
   made from scratch.
 * Copy from Aurora: name builder, TLUT range hash, DDS reader (MIT, keep the notice). Not
