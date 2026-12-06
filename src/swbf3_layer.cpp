@@ -9,10 +9,54 @@
 #include <thread>
 #include <chrono>
 #include <cmath>
+#include <map>
+#include <set>
+#include <vector>
+#include <cstdio>
 
 namespace {
-PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard;
+PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel;
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
+
+
+// ---- bot probe (docs/fixes.md #5) ------------------------------------------------------------
+// SWBF3_AIREC=FILE writes one "S" row per bot per second in the old ai_record.csv layout
+// (S,t,p,side,class,human,x,y,z,hp,vt,label,tgt,dist,seen,veh,fire,...; unknown columns -1).
+// Found by dumping live memory (see docs/fixes.md): the object that sets a label is an AI
+// state; state+0xB4 is its soldier's state stack C, C+4 the soldier's transform T, and T+0xF0
+// its world position (3 floats). Moving/firing are computed by the reader from x,y,z and label.
+struct Bot { uint32_t state; double seen; };
+std::map<uint32_t, Bot> g_bots;   // by state stack C
+double g_rec_last = -10, g_rec_t0 = -1;
+void botprobe_label(uint32_t state) {
+    static const char* path = std::getenv("SWBF3_AIREC");
+    if (!path || !state) return;
+    static auto t0 = std::chrono::steady_clock::now();
+    double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    uint32_t c = ld32(state + 0xB4);
+    if (c) g_bots[c] = {state, t};
+    if (t - g_rec_last < 1.0) return;
+    g_rec_last = t;
+    static FILE* f = std::fopen(path, "w");
+    if (!f) return;
+    static bool head = (std::fputs("#ai_record,5,swbf3-recomp bot probe (src/swbf3_layer.cpp)\n#S,t,p,side,class,human,x,y,z,hp,vt,label,tgt,dist,seen,veh,fire\n", f), true);
+    (void)head;
+    if (g_rec_t0 < 0) g_rec_t0 = t;
+    for (auto it = g_bots.begin(); it != g_bots.end();) {
+        if (t - it->second.seen > 3.0) { it = g_bots.erase(it); continue; }
+        uint32_t tr = ld32(it->first + 4);
+        if (tr >= 0x80000000u && tr < 0x94000000u) {
+            float p[3];
+            for (int i = 0; i < 3; ++i) { uint32_t w = ld32(tr + 0xF0 + 4 * i); std::memcpy(&p[i], &w, 4); }
+            std::string label = guest_str(it->second.state + 0x74);
+            int fire = label.find("Fire") != std::string::npos || label.find("Shoot") != std::string::npos;
+            std::fprintf(f, "S,%.1f,%u,-1,-1,0,%.1f,%.1f,%.1f,-1,%u,%s,-1,-1,-1,0,%d\n", t - g_rec_t0, it->first, p[0], p[1], p[2],
+                         ld32(it->second.state), label.c_str(), fire);
+        }
+        ++it;
+    }
+    std::fflush(f);
+}
 
 // SWBF3_GPWATCH=1: every 5 s, the engine's GP-position bookkeeping (803F1C74,
 // 803F1D20, 803F222C) and the CP's FIFO pointers: why a frame-end wait spins.
@@ -206,6 +250,14 @@ void install() {
     o_scoreboard = rt_override(0x8018BB54, "create_GUI_Menu_Scoreboard_BF", [](PPCContext& c) {
         if (std::getenv("SWBF3_FIXLOG")) rt_log("fix: GUI_Menu_Scoreboard_BF created");
         o_scoreboard(c);
+    });
+
+    // docs/fixes.md #5 bot probe (SWBF3_BOTDUMP=1: hex dumps of the first brains).
+    // CBFAIPilotState::NeedsToLand (8000772C) is really the AI brain's SetLabel(fmt, ...): the
+    // debug text lands at brain+0x74. Every brain that sets a label is tracked.
+    o_setlabel = rt_override(0x8000772C, "CBFAIPilotState::NeedsToLand (AI SetLabel)", [](PPCContext& c) {
+        botprobe_label(c.r[3]);
+        o_setlabel(c);
     });
 }
 RtGameLayer layer("swbf3", install);

@@ -10,3 +10,4 @@ fileRead                     # logged with SWBF3_RESLOG=1
 hwGpuHangCheck               # logged when it would reset GX (SWBF3_GPWATCH=1)
 8005942C                     # AIGroupBF::sub_8005942C: route-chain copy; bounded (docs/fixes.md #1)
 8018BB54                     # create_GUI_Menu_Scoreboard_BF: logged with SWBF3_FIXLOG=1
+8000772C                     # AI brain SetLabel(fmt, ...): bot probe (docs/fixes.md #5)

@@ -44,3 +44,51 @@ So story mode (8, if that is what it is) may show a different page by design; no
 Words 0..7 of `*_-_nav.war` (big endian). Native maps: word5 = 125..591. Converted: 14..149; bad maps
 `bf1_kam1` (442, 1039, ..., 30), `bf1_rhn2` (774, 1804, ..., 35) are among the smallest files but
 `bf2_tan1` (14) is fine, so this alone says nothing.
+
+## 5. Story mode on our build (run 2026-12-07)
+
+Script: title, profile, Play, Story Campaign (second entry), Tatooine (Act I Mission 1), A.
+* Reached: the hyperspace loading screen, the "ACT I: A SPLINTERED LEGION" title, the intro
+  cutscenes (three cruisers over a planet, an Imperial officer's dialogue) and then playable
+  Tatooine ("Main Objective: Engage the Droid Invaders", player on foot). About 470 s from
+  boot. Sound in 456 of 475 one-second windows (`tools/wavstats.py`), peaks to -1.8 dBFS; one
+  `DVDOpen` warning for `timeline_tpfs/cs01.tpf`. Whether the dialogue is audible was judged only
+  from the mix, not by ear.
+* A second identical run froze after the story load (`audio: N blocks without a new AX frame`,
+  title frame stuck): story load can still hang; not investigated.
+* NOT reached: cs00a-cs00d (the Prologue and later Tatooine cutscenes), the rancor fight and the AT-TE
+  "floating" scene, and the scoreboard handler in story mode (mode 8). They need many minutes of
+  real play; the scripted input cannot fight. So (a), (b) for cs00c/d and (c) remain open.
+
+## 6. Bot probe (`SWBF3_AIREC=FILE`)
+
+`CBFAIPilotState::NeedsToLand` (8000772C) is in fact the AI states' `SetLabel(fmt, ...)`; its r3 is
+the state object, label text at +0x74. A native override tracks every state that sets a label.
+Found by dumping live memory: `state+0xB4` = the soldier's state stack C, `C+4` = a transform T,
+`T+0xF0` = three floats, the soldier's world position (matches a second copy at another
+object to within 0.3 m). Once per second it writes `S,t,p,side,class,human,x,y,z,hp,vt,label,...,fire`
+rows in the old `ai_record.csv` layout (side, class, hp, target unknown = -1; `fire` = label contains
+"Fire" or "Shoot"). `tools/ai_probe_report.py FILE [skip_seconds]` prints bot-seconds, moving % (> 0.5 m
+horizontal per second) and firing %. Rows with position 0,0,0 or NaN (soldier without a body, many
+flying bots) are dropped.
+
+Measured, Conquest, default settings, about 400 s each including load (`fix_map.sh` pointer-clicks the planet):
+
+| map | bots | bot-seconds | moving | firing |
+|---|---|---|---|---|
+| Hoth | 17 | 2332 | 16.6 % | 0.6 % |
+| Endor | 34 | 2831 | 15.4 % | 3.2 % |
+
+Caveats, so the numbers are not over-read: the position field is correct for ground soldiers but
+unverified against ground truth; the record starts at boot, not at match start (the first ~70 s
+are load); the firing column is a label guess, since bullets or targets are not read; hp is missing.
+These percentages are far below the old recorder's native figures (54-64 % moving), so either our
+build's bots move less or the probe undercounts: not resolved. Next: read the target and health
+from the soldier's state stack, and skip until the match starts.
+
+## Not done from the 0.4.3 backlog (W1-W17)
+
+No W item is implemented. The coordinator's later spec file was derived from the other port's EXE,
+which this lane may not use, so none of it was read beyond its first page and none was used.
+W1 (grenade-light leak) was looked at from the DOL only: `ticking_grenade` code (800EEEC0..800EF5A8)
+holds no light/blink effect; it must be spawned from data/timeline, not found yet.
