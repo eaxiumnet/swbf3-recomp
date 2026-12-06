@@ -7,3 +7,4 @@ KPADSetSensorHeight          # (chan, level): the pointer's sensor-bar height; n
 DVDConvertPathToEntrynum     # logged with SWBF3_DVDLOG=1 (path -> entry), then the original
 resRelocateFile              # logged with SWBF3_RESLOG=1
 fileRead                     # logged with SWBF3_RESLOG=1
+hwGpuHangCheck               # logged when it would reset GX (SWBF3_GPWATCH=1)

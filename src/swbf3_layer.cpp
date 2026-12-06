@@ -4,12 +4,48 @@
 #include "rt.h"
 #include <cstdlib>
 #include <string>
+#include <thread>
+#include <chrono>
 
 namespace {
-PPCFunc o_path_to_entry, o_reloc, o_read;
+PPCFunc o_path_to_entry, o_reloc, o_read, o_hang;
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
 
+// SWBF3_GPWATCH=1: every 5 s, the engine's GP-position bookkeeping (803F1C74,
+// 803F1D20, 803F222C) and the CP's FIFO pointers: why a frame-end wait spins.
+void gp_watch() {
+    const uint32_t b = 0x80971318;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        std::string s;
+        char buf[160];
+        for (uint32_t slot = 0; slot < 3; ++slot) {
+            uint32_t e = b + slot * 0x28;
+            std::snprintf(buf, sizeof buf, " [%u] tgt %08X:%08X fr %08X", slot, ld32(e + 0x2508), ld32(e + 0x250C), ld32(e + 0x2520));
+            s += buf;
+        }
+        char ipc[128];
+        ios_report(ipc, sizeof ipc);
+        rt_log("gpwatch: pi cause %08X mask %08X %s", ppc_mmio_read(0xCC003000, 4), ppc_mmio_read(0xCC003004, 4), ipc);
+        rt_log("gpwatch: last rd %08X wraps %u cp rd %04X%04X wr %04X%04X%s", ld32(b + 0x24D0), ld32(b + 0x24D4),
+               ppc_mmio_read(0xCC00003A, 2), ppc_mmio_read(0xCC000038, 2), ppc_mmio_read(0xCC000036, 2),
+               ppc_mmio_read(0xCC000034, 2), s.c_str());
+    }
+}
+
 void install() {
+    if (std::getenv("SWBF3_GPWATCH")) {
+        std::thread(gp_watch).detach();
+        o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {
+            static int n = 0;
+            if (c.f[1] > 0.5 && n++ < 5)
+                rt_log("gpu-hang check: waited %.3f s, token %04X; cp rd %04X%04X wr %04X%04X bp %04X%04X", c.f[1],
+                       ld16(c.r[3]), ppc_mmio_read(0xCC00003A, 2), ppc_mmio_read(0xCC000038, 2),
+                       ppc_mmio_read(0xCC000036, 2), ppc_mmio_read(0xCC000034, 2), ppc_mmio_read(0xCC00003E, 2),
+                       ppc_mmio_read(0xCC00003C, 2));
+            o_hang(c);
+        });
+    }
     if (std::getenv("SWBF3_DVDLOG"))
         o_path_to_entry = ppc_hook("DVDConvertPathToEntrynum", [](PPCContext& c) {
             std::string path = guest_str(c.r[3]);
@@ -30,6 +66,12 @@ void install() {
             o_reloc(c);
             rt_log("res: -> %08X", c.r[3]);
         });
+    // B8: with wiikit's 50 us IPC replies about half the boots stalled in the
+    // frontend load (the loader stopped issuing reads at a random file, IPC
+    // idle). Most likely the race ios.cpp describes: a completion taken at an
+    // interrupt check before the game marked its own request pending. With
+    // 2 ms (still faster than the console's drive): 26 of 26 boots.
+    ios_set_reply_latency(2000);
     // KPADRead's body strides its samples by 0x84 (mulli r5, r30, 0x84 at
     // 804D1958): the Aug 2007 KPAD's KPADStatus.
     wpad_set_kpad_status_size(0x84);

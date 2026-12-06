@@ -1,2 +1,4 @@
 addr	name	evidence
 804C4D28	WPADSetDataFormat	between WPADGetDataFormat and WPADGetInfoAsync as in the SDK; (chan, fmt): sends the report mode and stores fmt at cb+0x8B8, which WPADGetDataFormat reads
+803F1E6C	hwGpuHangCheck	(u16* last_token, double waited_s): over 0.5 s without the draw-sync token moving it resets GX and draws the crash screen (803F139C...)
+803F2110	hwWaitGpuPosition	(slot): spins until the GP read position (803F1CA8) passes the slot target set by 803F222C, calling hwGpuHangCheck

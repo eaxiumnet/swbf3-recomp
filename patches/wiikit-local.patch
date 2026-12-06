@@ -117,6 +117,47 @@ index f3b4379..225ff52 100644
  }
  
  // ---- the record ------------------------------------------------------------------------------
+diff --git a/runtime/ios.cpp b/runtime/ios.cpp
+index d01a105..00f8539 100644
+--- a/runtime/ios.cpp
++++ b/runtime/ios.cpp
+@@ -53,7 +53,14 @@ struct Ctrl {
+ } ctrl;
+ uint32_t ppc_msg = 0, arm_msg = 0, irq_flags = 0, irq_mask = IRQ_IPC;
+ using Clock = std::chrono::steady_clock;
+-constexpr auto kReplyLatency = std::chrono::microseconds(50);
++// A port may need a longer reply time (ios_set_reply_latency; WIIKIT_IOS_LATENCY_US
++// overrides): a game whose own bookkeeping after an async call takes longer
++// than 50 us between interrupt checks loses the completion (SWBF3's loader).
++long g_reply_latency_us = 50;
++std::chrono::microseconds reply_latency() {
++    static const char* e = std::getenv("WIIKIT_IOS_LATENCY_US");
++    return std::chrono::microseconds(e ? std::atol(e) : g_reply_latency_us);
++}
+ struct Reply { uint32_t addr; Clock::time_point due; };
+ std::deque<uint32_t> requests;
+ std::deque<Reply> replies;
+@@ -398,7 +405,7 @@ void reply(uint32_t addr, int32_t result) {
+     wr32(addr, 8);
+     wr32(addr + 4, (uint32_t)result);
+     wr32(addr + 8, cmd);
+-    replies.push_back({addr, Clock::now() + kReplyLatency});
++    replies.push_back({addr, Clock::now() + reply_latency()});
+ }
+ 
+ int32_t execute(uint32_t addr) {
+@@ -555,3 +562,11 @@ void ios_init(const char* extract_dir, const char* nand_root) {
+     for (const char* d : {"/shared2/sys", "/tmp", "/sys"}) fs::create_directories(g_nand + d);
+     fs::create_directories(g_nand + data);
+ }
++
++void ios_set_reply_latency(long us) { g_reply_latency_us = us; }
++
++// the IPC's state, for a port's watchdog: what a stalled game waits for
++void ios_report(char* out, size_t n) {
++    std::snprintf(out, n, "ipc ctrl %02X irq %X/%X requests %zu replies %zu", ctrl.ppc(), irq_flags, irq_mask,
++                  requests.size(), replies.size());
++}
 diff --git a/runtime/mem.cpp b/runtime/mem.cpp
 index c164101..480b72e 100644
 --- a/runtime/mem.cpp
@@ -147,3 +188,16 @@ index c544428..e2e8d05 100644
  // Load a DOL's text and data sections at their addresses and clear its bss.
  // Returns the entry point, or 0 on failure.
  uint32_t mem_load_dol(const char* path);
+diff --git a/runtime/rt.h b/runtime/rt.h
+index daf73d5..5fcf5ca 100644
+--- a/runtime/rt.h
++++ b/runtime/rt.h
+@@ -88,6 +88,8 @@ std::chrono::steady_clock::time_point hw_tick();   // timed device events; retur
+ extern bool g_mmio_log;                            // log every first access to a register
+ 
+ // ---- the Wii Remote (wpad.cpp) -------------------------------------------------------
++void ios_set_reply_latency(long us);                // IPC replies no sooner than this (default 50)
++void ios_report(char* out, size_t n);               // the IPC's state in one line
+ void wpad_install();                               // WPAD/KPAD hooks
+ // KPADStatus's size in the game's SDK (KPADRead fills whole samples): 0xF0
+ // by default; the SDKs of 2006-07 have 0x84. The fields up to 0x5F agree.

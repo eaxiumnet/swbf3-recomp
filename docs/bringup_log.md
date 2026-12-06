@@ -115,3 +115,39 @@ log reaches the title's `STR_NET_LAN` line and the frame dump shows PRESS START.
 
 So about half the boots reach the title with audio on, a quarter without:
 B8 is the one blocker between "reached once" and "reaches every time".
+
+# M2 session (2026-12-06, from 19:42)
+
+## B8 fixed: 26 of 26 boots reach the title
+
+Tooling: `tools/boot_check.sh N SECS` boots wiiboot N times (fresh shader
+cache each), counts the logs that reach the title, and on a boot that does
+not, attaches gdb (`tools/hang_bt.gdb`) for every host thread's stack.
+`SWBF3_GPWATCH=1` adds a 5 s watchdog of the GP FIFO bookkeeping, the PI
+cause/mask and the IPC state.
+
+What was ruled out, in order:
+1. Lost decrementer: the watch's "due in -N ticks" stays small across
+   samples; DEC is delivered and re-armed. Not it.
+2. GPU-hang recovery (the engine's `hwGpuHangCheck` at 803F1E6C resets GX if
+   the GP does not reach a target in 0.5 s; named in `config/swbf3-names.tsv`):
+   hooked and logged, never taken in a hung boot. Not it.
+3. A stuck renderer or deadlock: gdb shows the renderer idle, the clock
+   thread alive, the guest's two threads switching normally, frames
+   advancing (the engine's frame counter keeps counting). Not it.
+4. Lost IPC reply: the IPC is idle (no requests, no replies) in hung boots.
+   But the *load* stops at a random file each time (a different last file in
+   each hung boot, `WIIKIT_DISCLOG=1`), and anything that slows the CPU thread
+   (disc logging: 0 of 4; `--no-audio`) makes it worse.
+
+That pattern is the race ios.cpp's own comment describes: an async request's
+completion delivered (50 us after the call, at the next interrupt check)
+before the game has marked the request pending, so the game waits forever.
+Raising the reply latency to 2 ms (`ios_set_reply_latency(2000)` from
+`src/swbf3_layer.cpp`; new wiikit API in the patch, env
+`WIIKIT_IOS_LATENCY_US` overrides) fixed it: 6/6, 10/10 and 10/10 boots,
+each to the title in 5-8 s. The exact guest code that loses the completion
+was not identified; 2 ms is still faster than the console's drive.
+
+`docs/upstream_wiikit.md` has ready PR descriptions for the four wiikit
+changes (file-handle cap, overlay, MEM2 macro, reply latency). No PR opened.
