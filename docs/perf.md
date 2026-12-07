@@ -112,3 +112,62 @@ outermost functions only):
 
 Only 22 guest functions appear at all (the list is cut by the sampler's top-80-addresses rule and by the small
 share). `py -3 tools/autotest/profile.py <run> <exe> --guest --top 30` makes the list.
+
+## After the renderer split (master fbffd0a + B13), -O3
+
+`tools/smoke.sh` passes (`EXE=...`, own run folder). Two closed-loop matches per renderer, Tatooine:
+Vulkan (the default) 41.5 and 53.9 fps (median 47.7), GL (`--renderer gl`) 56.9 and 46.9 (median 51.9); no hang or
+crash. The closed-loop script (`WiiEnv.play()`: `SWBF3_SCRIPT_FILE`, the harness appends each press when the log flag
+it waits for is set, retries a failed menu walk) replaces the open-loop one in `matrix.py`.
+
+## The GP thread: moving FIFO decode off the game thread (prototype, branch `render-thread`)
+
+### Why
+The sampled profile (above) puts about half of the game thread's match time in wiikit's `gx.cpp`: `decode_vertices`
+(23 %), `bind_map` (23 %: a full-texture hash every time `GXInvalidateTexAll` bumps `tex_gen`, plus the EFB-copy hash
+compare), `parse` and `grow`. All of it runs inside `gx_pipe_burst`, i.e. in the game's own MMIO store, under the
+hardware lock, and the guest cannot go on until it is done.
+
+### Design
+* Producer (game thread): `gx_pipe_burst` still stores the 32-byte burst into the guest FIFO and moves the PI write
+  pointer (the game reads RAM and registers), then pushes the burst (with its FIFO address) on a queue instead of
+  parsing it. Breakpoint/`held` logic stays on this side and feeds the queue (`gp_feed`) in the same order as before.
+* Consumer (GP thread, `gp_main`): pops up to 256 bursts, `feed()`s them, then hands the finished record to the
+  renderer (`submit_record`, where a wait for the renderer now blocks this thread, not the game). It takes no
+  hardware lock: the parser's state is its own, the PE registers became atomics, `os_raise()` is already thread-safe.
+* What the game may believe has to stay true, because the old code made the GP "always idle":
+  * CP read pointer (0x38/0x3A) = the oldest burst not parsed (queue front), else as before; CP status "GP idle"
+    (0x0C) only with an empty queue; read-write distance counts the queue; a breakpoint counts as reached only after
+    the queue before it is parsed. Tokens and draw-done come when the parse (or the renderer) gets to them.
+  * Read-backs (`gx_efb_peek`, `gx_copy_to_ram`) first drain the queue (`gp_drain`), then run as before; the game
+    thread cannot add bursts meanwhile, so the parser state is quiet.
+  * Guest memory the parser reads (vertex arrays, display lists, textures) is now read later than the write: valid
+    on the console too, where the game may only reuse it after the GP has passed (read pointer, tokens, draw-done).
+* Switch: `WIIKIT_GXTHREAD=1` (off by default); `WIIKIT_GXDEBUG=1` prints the queue once a second.
+  Change set: `gx.cpp` only (in `patches/wiikit-local.patch`); the renderer frontend/backends (`src/render/*`) are
+  untouched, so it does not conflict with `r3-fsr`; it touches `gx_submit_pending` semantics (a no-op in thread mode)
+  which `src/render/video.cpp` calls through `hw.cpp`/`os.cpp`, not directly.
+
+### Result so far: not stable, not faster yet
+* Thread off (default): unchanged, 39.5 fps median in the same match (43.0, 36.0).
+* Thread on: boots, menus and the level load work (match flag at 73 and 78 s) but the game then dies in the match with
+  "GP is in unknown state / Recovering from a GPU crash" (its own watchdog in `hwWaitGpuPosition`, 0.5 s) and a
+  null-callback write in `GXTokenInterruptHandler`. Found and fixed on the way: the CP status register and
+  read-write distance (first crash within seconds), the breakpoint reached while bursts are still queued, the
+  hardware lock held while parsing (it serialised the two threads). Left: the watchdog still fires about 10 s into
+  a match, with the queue at 2,000 to 7,000 bursts (60 to 220 KB) and the GP thread running, and in one run all game
+  threads went idle with the renderer waiting (a lost wake-up, not seen again).
+* Throughput: the GP thread parsed about 450,000 bursts/s (14 MB/s of FIFO) and ran a backlog all the time in the
+  match: `perf:` shows 12 to 24 ms of vertex time per frame, now on the GP thread. The game thread's other half
+  (guest code, about 11 ms) cannot run ahead of that, so the best case is a frame time near max(GP, game), about 1.5x
+  at 12 to 14 ms each, not 2x, and only if the GP side is not slower for cache reasons.
+
+### Next steps (in order)
+1. Find why `hwWaitGpuPosition` does not see the position it waits for (it waits for the read pointer to reach a
+   mark the game derives from the write pointer and its breakpoint; log mark, read pointer, held, queue at the
+   timeout; compare with `WIIKIT_GXTHREAD=0`, where the read pointer never lags).
+2. Cheap wins on the GP side that need no thread: `hash_mem` (scalar, 8 bytes per step) runs over each bound texture
+   once per frame after `GXInvalidateTexAll` (`bind_map`, 23 %): a 4-lane or SIMD hash keeps the semantics and is a
+   few times faster; rehash only the textures whose registers changed; `decode_vertices` per-attribute branches can be
+   specialised per vertex format once per draw.
+3. Split the parse: decode on a worker pool per draw (arrays snapshot) so the GP thread itself is not the limit.

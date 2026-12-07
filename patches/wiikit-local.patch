@@ -205,18 +205,66 @@ index 356b1e4..5ae4cf2 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..2a436ae 100644
+index f3b4379..89956f7 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
-@@ -21,6 +21,7 @@
+@@ -21,8 +21,12 @@
  // through the arrays, textures decoded to RGBA through TMEM's palettes and
  // cached by content, and EFB copies remembered by address so that a texture
  // read from there is the copy, kept on the host GPU.
 +#include "mem.h"
  #include "rt.h"
  #include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <thread>
  #include <chrono>
-@@ -96,7 +97,8 @@ bool bp_reached() { return bp_enabled() && gp_rptr() == bp_addr(); }
+ #include "gxtex.h"
+ #include "video.h"
+@@ -39,7 +43,7 @@ namespace {
+ 
+ uint32_t pi_base, pi_end, pi_wptr;                 // PI CPU FIFO (physical addresses)
+ uint16_t cp_reg16[0x40];                           // CP MMIO, 0xCC000000
+-uint16_t pe_ctrl, pe_token;                        // PE MMIO: interrupt control, token
++std::atomic<uint16_t> pe_ctrl{0}, pe_token{0};     // PE MMIO: interrupt control, token (the GP thread sets bits too)
+ uint32_t cp[0x100];                                // CP internal registers (VCD, VAT, arrays)
+ uint32_t bp[0x100];
+ uint32_t xf[0x1058];
+@@ -85,8 +89,31 @@ uint32_t bp_addr() { return (uint32_t)(cp_reg16[0x1F] & 0x3FFF) << 16 | cp_reg16
+ struct Burst { uint32_t addr; uint8_t b[32]; };
+ std::vector<Burst> held;
+ uint32_t pi_wptr_addr() { return pi_wptr & 0x1FFFFFFFu; }
+-uint32_t gp_rptr() { return held.empty() ? pi_wptr_addr() : held.front().addr; }
+-bool bp_reached() { return bp_enabled() && gp_rptr() == bp_addr(); }
++// The GP thread (WIIKIT_GXTHREAD=1 turns it on; prototype): the bursts the GP may read are queued here by the game's thread
++// and parsed, in order, by gp_main. The GP's read pointer is the oldest burst not parsed yet, so what the game
++// believes the GP has read (it may then reuse that memory) is true; draw-done and tokens come when the parse
++// reaches them. A read-back (EFB peek) drains the queue first. docs/perf.md, "The GP thread".
++struct GpQueue {
++    std::mutex mx;
++    std::condition_variable cv, idle;
++    std::deque<Burst> q;
++    bool busy = false;
++} gpq;
++bool g_gpthread = false;
++uint32_t gp_backlog() {                  // bursts queued for the GP thread, the one it is parsing included
++    if (!g_gpthread) return 0;
++    std::lock_guard<std::mutex> lk(gpq.mx);
++    return (uint32_t)gpq.q.size();
++}
++uint32_t gp_rptr() {
++    if (g_gpthread) {
++        std::lock_guard<std::mutex> lk(gpq.mx);
++        if (!gpq.q.empty()) return gpq.q.front().addr;
++    }
++    return held.empty() ? pi_wptr_addr() : held.front().addr;
++}
++// the GP is at the breakpoint only once it has parsed everything queued before it
++bool bp_reached() { return bp_enabled() && gp_backlog() == 0 && gp_rptr() == bp_addr(); }
+ // The FIFO's watermarks (CP 0x28/0x2A high, 0x2C/0x2E low): while the GP is
+ // held, the CPU fills the FIFO; past the high one the CP raises its overflow
+ // interrupt and the SDK suspends the writing thread (GXSetCurrentGXThread's)
+@@ -96,7 +123,8 @@ bool bp_reached() { return bp_enabled() && gp_rptr() == bp_addr(); }
  uint32_t held_bytes() { return (uint32_t)held.size() * 32; }
  uint32_t cp_hiwater() { return (uint32_t)(cp_reg16[0x15] & 0x3FFF) << 16 | cp_reg16[0x14]; }
  uint32_t cp_lowater() { return (uint32_t)(cp_reg16[0x17] & 0x3FFF) << 16 | cp_reg16[0x16]; }
@@ -226,7 +274,7 @@ index f3b4379..2a436ae 100644
  bool cp_underflow() { return held_bytes() < cp_lowater(); }
  
  uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
-@@ -109,7 +111,7 @@ void warn_once(const char* what, uint32_t v) {
+@@ -109,7 +137,7 @@ void warn_once(const char* what, uint32_t v) {
  
  // guest physical range [a, a + n) is in MEM1 or MEM2
  bool mem_ok(uint32_t a, size_t n) {
@@ -235,7 +283,7 @@ index f3b4379..2a436ae 100644
  }
  
  // ---- the record ------------------------------------------------------------------------------
-@@ -142,6 +144,19 @@ void flush(bool force) {
+@@ -142,6 +170,19 @@ void flush(bool force) {
  uint64_t hash_mem(const uint8_t* p, size_t n) {
      uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
      size_t i = 0;
@@ -255,7 +303,132 @@ index f3b4379..2a436ae 100644
      for (; i + 8 <= n; i += 8) {
          uint64_t w;
          std::memcpy(&w, p + i, 8);
-@@ -794,7 +809,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+@@ -611,6 +652,18 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+     return n;
+ }
+ 
++void feed(const uint8_t* b, int n);
++void gp_feed(uint32_t addr, const uint8_t* b, int n) {
++    if (!g_gpthread) { feed(b, n); return; }
++    Burst h{addr, {}};
++    std::memcpy(h.b, b, (size_t)std::min(n, 32));
++    {
++        std::lock_guard<std::mutex> lk(gpq.mx);
++        gpq.q.push_back(h);
++    }
++    gpq.cv.notify_one();
++}
++
+ void feed(const uint8_t* b, int n) {
+     if (desync) return;
+     stream.insert(stream.end(), b, b + n);
+@@ -626,6 +679,7 @@ void feed(const uint8_t* b, int n) {
+ }  // namespace
+ 
+ static void submit_record(bool may_keep);
++static void gp_drain();
+ 
+ void gx_trace_next_frame() { trace_next = true; }
+ 
+@@ -634,6 +688,7 @@ void gx_trace_next_frame() { trace_next = true; }
+ // record so far is handed over, and the renderer reads the EFB back once it
+ // has drawn it; peeks read that copy until anything more is recorded.
+ uint32_t gx_efb_peek(uint32_t a) {
++    gp_drain();
+     static std::mutex mx;
+     static std::vector<uint32_t> argb, z;
+     static uint64_t at = UINT64_MAX;
+@@ -699,6 +754,7 @@ static void encode_tex(uint32_t fmt, int w, int h, const uint8_t* rgba, uint8_t*
+ }
+ 
+ bool gx_copy_to_ram(uint32_t addr) {
++    gp_drain();
+     CopyRec rec_copy;
+     bool known = false;
+     hw_run_locked([&] {
+@@ -720,9 +776,56 @@ bool gx_copy_to_ram(uint32_t addr) {
+     return true;
+ }
+ 
++static void gp_main() {
++    std::vector<Burst> batch;
++    for (;;) {
++        {
++            std::unique_lock<std::mutex> lk(gpq.mx);
++            gpq.cv.wait(lk, [] { return !gpq.q.empty(); });
++            size_t n = std::min<size_t>(gpq.q.size(), 256);
++            batch.assign(gpq.q.begin(), gpq.q.begin() + (ptrdiff_t)n);
++            gpq.busy = true;
++        }
++        // no hardware lock: the parser's state is this thread's own (the game's thread only reads it after a drain),
++        // the PE registers are atomic, and a wait for the renderer must not hold up the game's MMIO
++        for (auto& b : batch) feed(b.b, 32);
++        {
++            std::lock_guard<std::mutex> lk(gpq.mx);
++            gpq.q.erase(gpq.q.begin(), gpq.q.begin() + (ptrdiff_t)batch.size());
++        }
++        os_raise();                                      // the read pointer moved: a breakpoint may be reached
++        static std::atomic<uint64_t> parsed{0};
++        static auto last = std::chrono::steady_clock::now();
++        parsed += batch.size();
++        if (std::getenv("WIIKIT_GXDEBUG") && std::chrono::steady_clock::now() - last > std::chrono::seconds(1)) {
++            last = std::chrono::steady_clock::now();
++            rt_log("gp: %llu bursts parsed, queue %zu, pe_ctrl %X, rec %zu", (unsigned long long)parsed.load(), gpq.q.size(), (unsigned)pe_ctrl.load(), rec.size());
++        }
++        if (submit_pending) submit_record(false);        // this thread may wait for the renderer
++        {
++            std::lock_guard<std::mutex> lk(gpq.mx);
++            gpq.busy = false;
++            if (gpq.q.empty()) gpq.idle.notify_all();
++        }
++    }
++}
++
++// the game's thread, before it reads back from the renderer (not under the hardware lock)
++static void gp_drain() {
++    if (!g_gpthread) return;
++    std::unique_lock<std::mutex> lk(gpq.mx);
++    gpq.idle.wait(lk, [] { return gpq.q.empty() && !gpq.busy; });
++}
++
+ void gx_init() {
+     video = video_enabled();
+     g_efb_peek = gx_efb_peek;
++    const char* e = std::getenv("WIIKIT_GXTHREAD");          // prototype: opt in (docs/perf.md, "The GP thread")
++    if (video && e && e[0] == '1') {
++        g_gpthread = true;
++        std::thread(gp_main).detach();
++        rt_log("gx: the GP runs on a thread of its own (WIIKIT_GXTHREAD=1)");
++    }
+ }
+ 
+ // While the renderer is behind, the game's thread waits here; the console's
+@@ -753,7 +856,7 @@ static void submit_record(bool may_keep) {
+     }
+ }
+ 
+-void gx_submit_pending() { submit_record(true); }
++void gx_submit_pending() { if (!g_gpthread) submit_record(true); }
+ 
+ // The write-gather pipe: CPU stores to 0xCC008000 collect in a 32-byte
+ // buffer, and reach the FIFO in memory as 32-byte bursts, as on the console
+@@ -772,7 +875,7 @@ static void gp_run() {
+     if (!(cp_reg16[1] & 1)) return;
+     size_t k = 0;
+     while (k < held.size() && !(bp_enabled() && held[k].addr == bp_addr())) {
+-        feed(held[k].b, 32);
++        gp_feed(held[k].addr, held[k].b, 32);
+         ++k;
+     }
+     held.erase(held.begin(), held.begin() + (ptrdiff_t)k);
+@@ -788,13 +891,13 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+         else pi_wptr = (pi_wptr & PI_WRAP) | a;
+     }
+     if (!linked()) return;
+-    if (held.empty() && !(bp_enabled() && at == bp_addr())) { feed(b, n); return; }
++    if (held.empty() && !(bp_enabled() && at == bp_addr())) { gp_feed(at, b, n); return; }
+     Burst h{at, {}};
+     std::memcpy(h.b, b, 32);
      held.push_back(h);
      if (cp_overflow()) {
          static bool told = false;
@@ -264,7 +437,30 @@ index f3b4379..2a436ae 100644
      }
      if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
  }
-@@ -874,3 +889,4 @@ void gx_report() {
+@@ -816,9 +919,9 @@ uint32_t gx_cp_read(uint32_t off, int size) {
+         uint32_t wp = pi_wptr & PI_ADDR;
+         switch (o) {
+         case 0x00:                                       // overflow, underflow, GP read idle, command idle, breakpoint
+-            return (uint16_t)((cp_overflow() ? 1 : 0) | (cp_underflow() ? 2 : 0) | 0x0C | (bp_reached() ? 0x10 : 0));
+-        case 0x30: return (uint16_t)(held.size() * 32);  // read-write distance: what is held
+-        case 0x32: return (uint16_t)(held.size() * 32 >> 16);
++            return (uint16_t)((cp_overflow() ? 1 : 0) | (cp_underflow() ? 2 : 0) | (gp_backlog() ? 0 : 0x0C) | (bp_reached() ? 0x10 : 0));
++        case 0x30: return (uint16_t)((held.size() + gp_backlog()) * 32);  // read-write distance: what is queued or held
++        case 0x32: return (uint16_t)((held.size() + gp_backlog()) * 32 >> 16);
+         case 0x34: return (uint16_t)wp;                  // write pointer
+         case 0x36: return (uint16_t)(wp >> 16);
+         case 0x38: return (uint16_t)gp_rptr();           // read pointer
+@@ -852,7 +955,8 @@ uint32_t gx_pe_read(uint32_t off, int) {
+ void gx_pe_write(uint32_t off, uint32_t v, int) {
+     if (off == 0x0A) {
+         uint16_t clear = (uint16_t)(v & 0xC);            // status bits: write 1 to clear
+-        pe_ctrl = (uint16_t)((v & 3) | (pe_ctrl & 0xC & ~clear));
++        uint16_t old = pe_ctrl;
++        while (!pe_ctrl.compare_exchange_weak(old, (uint16_t)((v & 3) | (old & 0xC & ~clear)))) {}
+     }
+ }
+ 
+@@ -874,3 +978,4 @@ void gx_report() {
             (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
             (unsigned long long)st.readbacks);
  }
