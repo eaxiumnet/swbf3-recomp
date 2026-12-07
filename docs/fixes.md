@@ -204,8 +204,17 @@ Not implemented; what was found:
 
 ## Converted-map crashes (`mods/15-xbenjames-maps`)
 
-Test: each map swapped into the Hoth slot (`XB_SWAP=hoth=<map>`, `build.py --levelselect-only`), Instant
-Action, scripted 330 s match, GL, clean NAND, minimised. Two game bugs that stock data never reaches:
+`tools/convmap.sh` runs one map deterministically: the map's levelselect block is swapped into the
+fixed Hoth planet slot (`XB_SWAP=hoth=<map>`, `build.py --levelselect-only`), a clean NAND is copied
+for every attempt, and the fixed-time input script opens Instant Action on Hoth (`@-0.27,-0.42`) and
+starts a match; 345 s, GL, minimised (`WIIKIT_NOFOCUS=1`), guards on.  A run that has not loaded the
+map by 110 s is killed and retried (an intermittent host GPU-watchdog recovery can leave the frontend
+on the wrong screen).  A pass is the map's `bg/<map>/` load, two `Averages have been reset` lines and
+no fatal guest read; `SWBF3_FIXLOG=1` records the guard hits.  Build the run overlay and the
+levelselect from the same pack upload: the newest Addon zips (2026-12-06 23:21) make bf1_end1's setup
+57,532 bytes, the older `swbf3pc_packs_v0.4.2` snapshot 57,528; a block from the older set against the
+newer overlay loads bf1_end1 and then reads NULL in `CTickingComponent_MoveBg::Serialise`.  That is an
+asset mismatch, not a map crash.  Two game bugs that stock data never reaches:
 
 * **space_spawn_guard, 8009B850** (switch `8009B850`, helper on 801E028C). bf1_rhn2, bf1_kam1, bf2_pol1,
   bf2_dag1 and bf1_end1 all crashed with `guest read at 00000000`, lr 8009BBE4
@@ -222,12 +231,23 @@ Action, scripted 330 s match, GL, clean NAND, minimised. Two game bugs that stoc
   team (logged: team 2). Eight of its ten callers test for NULL; `npc_gun_handling_component`
   (8021260C) and `CAIGrenadeReactState` (8001A198) do not. For those two the guard returns the game's
   static iterator (80754CA4) set up empty (its constructor's fields, count 0): no hits.
-* bf2_fel1 did not hang here: 330 s, 10,393 frames, bots fighting (tickets falling).
+* bf2_fel1 did not hang here: 345 s, 10,389 frames, bots fighting (tickets falling).
 
-| map | guards off | guards on |
-|---|---|---|
-| bf1_tat1 | crash at match start (0x19A) | 330 s, no crash, team-2 query guarded |
-RESULTS_PENDING
+| map | result (345 s, guards on) | fix log | notes |
+|---|---|---|---|
+| bf1_end1 | pass, 10,431 frames | space 5 | |
+| bf1_kam1 | pass, 18,238 frames | space 5 | |
+| bf1_rhn2 | pass, 15,977 frames | space 5 | attempt 1 stalled before the map load; retry passed |
+| bf2_dag1 | pass, 16,698 frames | space 5 | |
+| bf2_pol1 | pass, 13,443 frames | space 5 | attempt 1 stalled; retry passed |
+| bf1_tat1 | pass, 16,210 frames | team 5 | one host GPU-watchdog recovery mid-run, survived |
+| bf2_fel1 | pass, 10,389 frames | — | attempt 1 stalled; retry passed |
+
+With `--override 80046B0C=off`, bf1_tat1 crashes at match start (`guest read at 0000019A`); the guarded
+run above passes.  bf2_pol1 also needs the route count-fit (commit `f0bb6bd`, in this build): without it
+a route chain reaches a node it cannot handle at `sub_802BCCCC+0x90`.  No log in the seven passing runs
+has a fatal guest read.  Logs: `run_xb/convmap_<map>/log_<n>.txt`, summary
+`run_xb/convmap_summary.txt`.
 
 ## Bot-probe follow-ups
 
