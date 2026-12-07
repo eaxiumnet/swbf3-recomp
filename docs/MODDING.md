@@ -106,6 +106,8 @@ community, put them anywhere, set `FRD_RESCOMP`.
 | `60-bolt-range` | 0 | vehicle/turret bolts reach 400 m | `FRD_RESCOMP` |
 | `70-bf2-menu-sound` | 0 | the menu select sound becomes Battlefront II's menu accept sound | `SWBF2_LVL` |
 | `71-bf2-rifles` | 0 | the four infantry rifles take Battlefront II's rifle stats | `SWBF2_LVL`, `FRD_RESCOMP` |
+| `72-es-sounds` | 0 | Elite Squadron (PSP) menu clicks and ground/space/hyperspace transition stings | `PSP_ES_DIR`, `FFMPEG` |
+| `73-bf2-chatter-vo` | 0 | clone and droid "Spread out!" chatter becomes Battlefront II's "Take cover!" lines, subtitles too | `SWBF2_LVL` |
 | `90-example-string` | 0 | template: one changed string | nothing |
 
 ### 10-prompt-fixes
@@ -174,6 +176,38 @@ speed x lifetime is 400 m, in `guninfomgr.war`; inherited values come from
 A 20-line template: reads a string table from DATA, changes one string, writes
 it to `disc/`. It changes the main menu hint to a longer text, which also proves
 that a replacement of a different size works.
+
+### 72-es-sounds
+
+From Star Wars Battlefront: Elite Squadron (PSP, 2009), your own copy (`PSP_ES_DIR` = the extracted
+`PSP_GAME/USRDIR`; an ffmpeg >= 4 for ATRAC3+, `FFMPEG`). `mapping.tsv`:
+
+* menu: ES `ui_navigation` -> `hud/gui_updown` (cursor move), `ui_fail` -> `hud/gui_barred`,
+  `ui_cancel` -> `hud/gui_back` (VAG effects from `SOUNDS/GMSND.ASR`, 11,025 Hz, encoded at 32 kHz).
+  `gui_select` is left to `70-bf2-menu-sound`.
+* transitions (`SOUNDS/STREAMS/*.AT3`, stereo 44.1 kHz, averaged to mono 32 kHz): G2S (ground to
+  space) on the four `atmosphere_transition/ship_exit_*`, S2G on the four `ship_reentry_*_end`
+  (the `*_loop` files are kept: a sting in a loop slot would repeat through the reentry), S2H on
+  the four `hyperspace/*_into*`, H2S on the three `*_outof*`. The ES stings run 6.1 s (S2H/H2S)
+  to 7.5 s (G2S/S2G) against 2 to 6 s originals; whether the game cuts them short is untested.
+
+`--only sfx` or `--only stream` (by hand) builds one half.
+
+### 73-bf2-chatter-vo
+
+The voice-line pipeline (`tools/convert/docs/voice_lines.md`, `scripts/voice_line.py`) on the
+grenade warning "Spread out!" of two speakers (`lines.tsv`):
+
+* clone trooper `english/mpl_122_clntr.dsp`: on this disc the shared placeholder recording
+  ("This is a blank placeholder sound"; 2,994 English files are that recording, 879 of the 1,034
+  clone trooper lines). It becomes BF2's clone `rep1_inf_chatter_grenade__5` ("Take cover!"),
+  matched to the loudness of three real clone lines (the placeholder's level means nothing).
+* battle droid `mpl_122_drdtr.dsp` (a real recording): BF2's droid `cis1_inf_chatter_grenade__2`
+  ("Take cover!"), matched to the original's loudness (limited by the peak: 4 dB quieter).
+
+Both subtitles (`STR_SPEECH_MPL_122_CLNTR`, `_DRDTR`) become "Take cover!". It writes the whole
+`strings_global.bs`, as `90-example-string` does: with both on, the later folder (90) wins and
+73's subtitles are lost.
 
 ### 70-bf2-menu-sound and 71-bf2-rifles
 
@@ -250,6 +284,8 @@ Tested with wiiboot (a copy of the 2026-12-06 build), scripted input like the re
 | `70-bf2-menu-sound` | (wiiboot of 2026-12-07, master with local changes) built from the BF2 PS2 disc; served; **plays**: an `WIIKIT_AXTRACE` run of the menu walk shows AX voice output equal, 4 samples at a time, to the new file's own decode at every menu A press (540 voice frames, `tools/convert/scripts/ax_match.py`), and the original sound nowhere |
 | `71-bf2-rifles` | (same build) built from the BF2 PS2 disc; decompile-diff shows only the 24 mapped lines; served; Instant Action match loads and plays with 70 and 71 on, no fatal log lines. Damage/rate in combat not measured |
 | `60-bolt-range` + `71-bf2-rifles` (composable edits) | setup_run applies 36 rows (12 + 24) to one `guninfomgr.war`: 45 changed lines after the compile round trip, none outside the edited fields; served with 70 on; Mustafar Instant Action loaded and played in 1 of 2 runs, the other died loading a capital-ship prop (`CCapitalShipProp::Serialise`, a NULL read), which reads no `guninfomgr` data; not seen without the mods but not ruled out either |
+| `72-es-sounds` | built from the ES ISO's files; the 3 menu sounds served; **plays**: with `WIIKIT_AXTRACE`, `ax_match.py --min-amp 1024` finds the new `gui_updown` (126 voice frames, at the DOWN presses) and `gui_barred` (546), the originals nowhere; `gui_back` not triggered by the walk. The 15 transition stings are built and encoded but **not verified**: no scripted run reaches a ship leaving or entering atmosphere or a hyperspace jump, and none of those files was read from disc |
+| `73-bf2-chatter-vo` | built from the BF2 PS2 disc; both lines and `strings_global.bs` served; **plays**: on a Bespin Instant Action match `ax_match.py --min-amp 1024` finds the new clone line (1,078 voice frames, several times from 161 s) and droid line (2,680, from 141 s) and the original droid line nowhere (the placeholder recording also shows, later, because 2,994 lines share it). Chatter is chance: 1 of 11 scripted matches (era and side vary) read these lines. The subtitle on screen was not checked |
 
 Known problems of the base build that you will meet while testing (not caused by mods):
 
