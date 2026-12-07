@@ -218,3 +218,22 @@ hardware lock, and the guest cannot go on until it is done.
 bit-identical to the old decoder over 12.9 million draws of a Tatooine match. Game-thread vertex+texture ms in the match,
 same scene, new / old: 4.3 / 5.35, 4.5 / 7.0, 2.8 / 4.2 (about 20 to 35 % less); match fps unchanged within the noise
 (44.9 / 44.0 median). Smoke passes. The GP thread work (opt-in, not stable) is on `render-thread`.
+
+### Update 3: watchdog hook, stress runs, the remaining deadlock (not default-on)
+* `hwGpuHangCheck` (the watchdog the game calls from `hwWaitGpuPosition`'s loop) is hooked always now: while the GP thread
+  has queued or running work it returns without resetting GX, up to 10 s (the loop keeps polling interrupts); no native
+  override of `hwWaitGpuPosition` was needed. The lag bound (`WIIKIT_GXQUEUE`) is 256 bursts by default.
+* Display-list snapshots were not done: the producer cannot find a CALL_DL command in the byte stream without parsing
+  (draw lengths depend on VCD/VAT), so a snapshot needs a command scanner on the game thread (CP register mirror,
+  command lengths, copy at DL calls), about the cost of a second parse. The small lag bound is the stand-in.
+* `tools/autotest/stress.py` (N matches, some under a 12-process CPU load, counts clean runs): thread on, 3 of 20-run
+  attempts were aborted early on what they showed: of the first 7 runs (3 + 4 with the debug state line) 2 were clean.
+* What the failures are (`gx_state()` printed by the hang hook): GP idle (queue 0) **held at its breakpoint**, the
+  breakpoint equal to the read pointer, 590 to 600 KB held (about two frames written beyond it), pe token one frame
+  behind; the game's thread is in `hwWaitGpuPosition` waiting for a position beyond the breakpoint, and the
+  breakpoint is moved only by the retrace callback, which waits for the frame this thread is writing: the B12 deadlock.
+  It happens with a lag bound of 8 bursts as well, so it is not the GP's lag: the thread model reaches a state the
+  synchronous one avoids (there the same game never gets two frames beyond the breakpoint). Not found why yet.
+  Next: log `held` and the breakpoint moves per frame in both modes and compare where they first differ; `held` only
+  stays small in the synchronous model because the parse of a frame inside the game's own thread throttles the writer.
+* Decision: the GP thread stays opt-in (`WIIKIT_GXTHREAD=1`); not merged to master, no default change.

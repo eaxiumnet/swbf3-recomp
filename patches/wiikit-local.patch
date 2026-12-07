@@ -252,7 +252,7 @@ index 356b1e4..c3d7245 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..6a66308 100644
+index f3b4379..c75b097 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
 @@ -21,8 +21,15 @@
@@ -557,7 +557,7 @@ index f3b4379..6a66308 100644
 +// stays here and grows; past kRecLimit the game's thread waits in gx_submit_pending, outside the hardware lock, as
 +// video_submit used to make it.
 +static std::atomic<size_t> g_rec_bytes{0};
-+static const size_t g_gpmax = std::getenv("WIIKIT_GXQUEUE") ? (size_t)std::atoi(std::getenv("WIIKIT_GXQUEUE")) : 2048;   // bursts
++static const size_t g_gpmax = std::getenv("WIIKIT_GXQUEUE") ? (size_t)std::atoi(std::getenv("WIIKIT_GXQUEUE")) : 256;   // bursts
 +constexpr size_t kRecLimit = 48u << 20;
 +static void gp_submit() {
 +    g_rec_bytes = rec.size();
@@ -640,11 +640,25 @@ index f3b4379..6a66308 100644
  }
  
  // While the renderer is behind, the game's thread waits here; the console's
-@@ -753,7 +1013,18 @@ static void submit_record(bool may_keep) {
+@@ -753,7 +1013,32 @@ static void submit_record(bool may_keep) {
      }
  }
  
 -void gx_submit_pending() { submit_record(true); }
++void gx_state(char* out, size_t n) {
++    size_t q; bool busy;
++    { std::lock_guard<std::mutex> lk(gpq.mx); q = gpq.q.size(); busy = gpq.busy; }
++    std::snprintf(out, n, "gx: queue %zu busy %d held %zu (front %08X) bp %08X en %d cpctrl %04X pe %04X token %04X wptr %08X rptr %08X rec %zu pending %d",
++                  q, (int)busy, held.size(), held.empty() ? 0 : held.front().addr, bp_addr(), (int)bp_enabled(), cp_reg16[1],
++                  (unsigned)pe_ctrl.load(), (unsigned)pe_token.load(), pi_wptr_addr(), gp_rptr(), g_rec_bytes.load(), (int)submit_pending);
++}
++
++bool gx_gp_busy() {
++    if (!g_gpthread) return false;
++    std::lock_guard<std::mutex> lk(gpq.mx);
++    return !gpq.q.empty() || gpq.busy;
++}
++
 +void gx_submit_pending() {
 +    if (!g_gpthread) { submit_record(true); return; }
 +    // The GP may lag the game by so much and no more (display lists and arrays are read when the GP parses them, and a
@@ -660,7 +674,7 @@ index f3b4379..6a66308 100644
  
  // The write-gather pipe: CPU stores to 0xCC008000 collect in a 32-byte
  // buffer, and reach the FIFO in memory as 32-byte bursts, as on the console
-@@ -772,7 +1043,7 @@ static void gp_run() {
+@@ -772,7 +1057,7 @@ static void gp_run() {
      if (!(cp_reg16[1] & 1)) return;
      size_t k = 0;
      while (k < held.size() && !(bp_enabled() && held[k].addr == bp_addr())) {
@@ -669,7 +683,7 @@ index f3b4379..6a66308 100644
          ++k;
      }
      held.erase(held.begin(), held.begin() + (ptrdiff_t)k);
-@@ -788,13 +1059,13 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+@@ -788,13 +1073,13 @@ void gx_pipe_burst(const uint8_t* b, int n) {
          else pi_wptr = (pi_wptr & PI_WRAP) | a;
      }
      if (!linked()) return;
@@ -685,7 +699,7 @@ index f3b4379..6a66308 100644
      }
      if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
  }
-@@ -816,9 +1087,9 @@ uint32_t gx_cp_read(uint32_t off, int size) {
+@@ -816,9 +1101,9 @@ uint32_t gx_cp_read(uint32_t off, int size) {
          uint32_t wp = pi_wptr & PI_ADDR;
          switch (o) {
          case 0x00:                                       // overflow, underflow, GP read idle, command idle, breakpoint
@@ -698,7 +712,7 @@ index f3b4379..6a66308 100644
          case 0x34: return (uint16_t)wp;                  // write pointer
          case 0x36: return (uint16_t)(wp >> 16);
          case 0x38: return (uint16_t)gp_rptr();           // read pointer
-@@ -852,7 +1123,8 @@ uint32_t gx_pe_read(uint32_t off, int) {
+@@ -852,7 +1137,8 @@ uint32_t gx_pe_read(uint32_t off, int) {
  void gx_pe_write(uint32_t off, uint32_t v, int) {
      if (off == 0x0A) {
          uint16_t clear = (uint16_t)(v & 0xC);            // status bits: write 1 to clear
@@ -708,7 +722,7 @@ index f3b4379..6a66308 100644
      }
  }
  
-@@ -874,3 +1146,4 @@ void gx_report() {
+@@ -874,3 +1160,4 @@ void gx_report() {
             (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
             (unsigned long long)st.readbacks);
  }

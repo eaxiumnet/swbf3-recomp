@@ -26,6 +26,9 @@
 #include <vector>
 #include <algorithm>
 
+bool gx_gp_busy();
+void gx_state(char* out, size_t n);   // wiikit gx.cpp: the GP thread has queued or running work
+
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_alloc, o_expalloc, o_periodic, o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read;
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
@@ -540,17 +543,27 @@ void install() {
     if (std::getenv("SWBF3_MEMWATCH")) std::thread(mem_watch).detach();
     if (std::getenv("SWBF3_MEMSITES"))
         std::thread([] { for (;;) { std::this_thread::sleep_for(std::chrono::seconds(30)); sites_dump(); } }).detach();
+    // hwGpuHangCheck(waited seconds) is the game's watchdog on hwWaitGpuPosition, which waits for the GP to drain the
+    // FIFO: after 0.5 s it declares a GPU crash and resets GX. With the GP on a thread of its own (WIIKIT_GXTHREAD) that
+    // wait is only for a thread that has queued work: do not reset while it is working, however loaded the host is (the
+    // wait loop keeps polling interrupts); log at 10 s, and only then let the original judge.
+    o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {
+        static int n = 0;
+        if (c.f[1] > 0.5 && gx_gp_busy() && c.f[1] < 10.0) return;
+        if (c.f[1] > 0.5 && n < 5) {
+            char st[400]; gx_state(st, sizeof st); rt_log("%s", st);
+            for (uint32_t slot = 0; slot < 3; ++slot) { uint32_t e = 0x80971318 + slot * 0x28;
+                rt_log("  slot %u: tgt %08X:%08X fr %08X", slot, ld32(e + 0x2508), ld32(e + 0x250C), ld32(e + 0x2520)); }
+        }
+        if (c.f[1] > 0.5 && n++ < 5)
+            rt_log("gpu-hang check: waited %.3f s, token %04X; cp rd %04X%04X wr %04X%04X bp %04X%04X", c.f[1],
+                   ld16(c.r[3]), ppc_mmio_read(0xCC00003A, 2), ppc_mmio_read(0xCC000038, 2),
+                   ppc_mmio_read(0xCC000036, 2), ppc_mmio_read(0xCC000034, 2), ppc_mmio_read(0xCC00003E, 2),
+                   ppc_mmio_read(0xCC00003C, 2));
+        o_hang(c);
+    });
     if (std::getenv("SWBF3_GPWATCH")) {
         std::thread(gp_watch).detach();
-        o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {
-            static int n = 0;
-            if (c.f[1] > 0.5 && n++ < 5)
-                rt_log("gpu-hang check: waited %.3f s, token %04X; cp rd %04X%04X wr %04X%04X bp %04X%04X", c.f[1],
-                       ld16(c.r[3]), ppc_mmio_read(0xCC00003A, 2), ppc_mmio_read(0xCC000038, 2),
-                       ppc_mmio_read(0xCC000036, 2), ppc_mmio_read(0xCC000034, 2), ppc_mmio_read(0xCC00003E, 2),
-                       ppc_mmio_read(0xCC00003C, 2));
-            o_hang(c);
-        });
     }
     // A level load that runs the game heap dry crashes later at a small address
     // (the engine does not check): say so where it happens.
