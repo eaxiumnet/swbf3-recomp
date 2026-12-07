@@ -196,3 +196,20 @@ hardware lock, and the guest cannot go on until it is done.
   the `GXInvalidateTexAll` rehash, already 4-lane in master's `hash_mem`), and the thread is worth adding after. In
   this state it does not give fps: thread on, the frame rate before the watchdog hit was 33 to 40 fps in the
   same scene where thread off gives 36 to 43 (39.5 median over 2 runs). Thread off stays the default and unchanged.
+
+### Update 2: plan-based vertex decode, GP thread re-tested (branch `render-thread`)
+* **Vertex decode:** `decode_vertices` now runs a cached plan per (VCD, VAT, matrix registers): a list of ops in stream
+  order with the GVtx destination, scale and format, a template vertex (defaults, white colours) copied per vertex,
+  array bases resolved once per draw. Output is bit-identical to the old decoder over 12.9 million draws of a match
+  (`WIIKIT_VTXCHECK`, since removed). Game-thread vertex+texture time in the match, same scene, thread off, pairs
+  new/old (`WIIKIT_VTXREF=1` selects the old one): 4.3 / 5.35, 4.5 / 7.0, 2.8 / 4.2 ms (about 20 to 35 % less); match fps
+  44.9 / 44.0 median (noise is larger than the difference).
+* **GP thread:** with the plan decoder, the wait for the renderer gone from the GP thread, a bound on how far the GP
+  may lag (`WIIKIT_GXQUEUE`, 2048 bursts = 64 KB; the writer waits in `gx_submit_pending`) and above-normal priority for
+  the GP thread, the thread-on runs split: matches that complete give 59.9, 52.0, 57.0, 45.0, 44.3 and 54.9 fps, against
+  44 to 45 with the thread off; but 4 of 10 runs hit the 0.5 s watchdog once (3 at the title or level load while the
+  machine was heavily loaded, one with the GP held at a breakpoint a FIFO lap behind) and one earlier run lost the
+  stream ("unknown command FF": a display list or array changed between the game's write and the GP's later read). So
+  the thread can give +20 to +30 % but is not safe to turn on: the watchdog needs the GP to drain within 0.5 s of wall
+  time under any load, and late reads of guest memory need a snapshot (display lists at least) at write time. It
+  stays opt-in (`WIIKIT_GXTHREAD=1`).

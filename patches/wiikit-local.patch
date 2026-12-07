@@ -235,10 +235,10 @@ index 356b1e4..5ae4cf2 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..ecfe132 100644
+index f3b4379..6a66308 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
-@@ -21,8 +21,12 @@
+@@ -21,8 +21,15 @@
  // through the arrays, textures decoded to RGBA through TMEM's palettes and
  // cached by content, and EFB copies remembered by address so that a texture
  // read from there is the copy, kept on the host GPU.
@@ -246,12 +246,15 @@ index f3b4379..ecfe132 100644
  #include "rt.h"
  #include <atomic>
 +#include <condition_variable>
++#ifdef _WIN32
++#include <windows.h>
++#endif
 +#include <deque>
 +#include <thread>
  #include <chrono>
  #include "gxtex.h"
  #include "video.h"
-@@ -39,7 +43,7 @@ namespace {
+@@ -39,7 +46,7 @@ namespace {
  
  uint32_t pi_base, pi_end, pi_wptr;                 // PI CPU FIFO (physical addresses)
  uint16_t cp_reg16[0x40];                           // CP MMIO, 0xCC000000
@@ -260,7 +263,7 @@ index f3b4379..ecfe132 100644
  uint32_t cp[0x100];                                // CP internal registers (VCD, VAT, arrays)
  uint32_t bp[0x100];
  uint32_t xf[0x1058];
-@@ -85,8 +89,31 @@ uint32_t bp_addr() { return (uint32_t)(cp_reg16[0x1F] & 0x3FFF) << 16 | cp_reg16
+@@ -85,8 +92,31 @@ uint32_t bp_addr() { return (uint32_t)(cp_reg16[0x1F] & 0x3FFF) << 16 | cp_reg16
  struct Burst { uint32_t addr; uint8_t b[32]; };
  std::vector<Burst> held;
  uint32_t pi_wptr_addr() { return pi_wptr & 0x1FFFFFFFu; }
@@ -272,7 +275,7 @@ index f3b4379..ecfe132 100644
 +// reaches them. A read-back (EFB peek) drains the queue first. docs/perf.md, "The GP thread".
 +struct GpQueue {
 +    std::mutex mx;
-+    std::condition_variable cv, idle;
++    std::condition_variable cv, idle, space;
 +    std::deque<Burst> q;
 +    bool busy = false;
 +} gpq;
@@ -294,7 +297,7 @@ index f3b4379..ecfe132 100644
  // The FIFO's watermarks (CP 0x28/0x2A high, 0x2C/0x2E low): while the GP is
  // held, the CPU fills the FIFO; past the high one the CP raises its overflow
  // interrupt and the SDK suspends the writing thread (GXSetCurrentGXThread's)
-@@ -96,7 +123,8 @@ bool bp_reached() { return bp_enabled() && gp_rptr() == bp_addr(); }
+@@ -96,7 +126,8 @@ bool bp_reached() { return bp_enabled() && gp_rptr() == bp_addr(); }
  uint32_t held_bytes() { return (uint32_t)held.size() * 32; }
  uint32_t cp_hiwater() { return (uint32_t)(cp_reg16[0x15] & 0x3FFF) << 16 | cp_reg16[0x14]; }
  uint32_t cp_lowater() { return (uint32_t)(cp_reg16[0x17] & 0x3FFF) << 16 | cp_reg16[0x16]; }
@@ -304,7 +307,7 @@ index f3b4379..ecfe132 100644
  bool cp_underflow() { return held_bytes() < cp_lowater(); }
  
  uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
-@@ -109,7 +137,7 @@ void warn_once(const char* what, uint32_t v) {
+@@ -109,7 +140,7 @@ void warn_once(const char* what, uint32_t v) {
  
  // guest physical range [a, a + n) is in MEM1 or MEM2
  bool mem_ok(uint32_t a, size_t n) {
@@ -313,7 +316,7 @@ index f3b4379..ecfe132 100644
  }
  
  // ---- the record ------------------------------------------------------------------------------
-@@ -142,6 +170,19 @@ void flush(bool force) {
+@@ -142,6 +173,19 @@ void flush(bool force) {
  uint64_t hash_mem(const uint8_t* p, size_t n) {
      uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
      size_t i = 0;
@@ -333,7 +336,158 @@ index f3b4379..ecfe132 100644
      for (; i + 8 <= n; i += 8) {
          uint64_t w;
          std::memcpy(&w, p + i, 8);
-@@ -611,6 +652,18 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+@@ -387,7 +431,125 @@ const uint8_t* fetch(uint32_t mode, int arr, int size, const uint8_t*& p, uint32
+     return host(virt(cp[0xA0 + arr] + idx * cp[0xB0 + arr] + sub));
+ }
+ 
+-uint8_t decode_vertices(const VtxFmt& f, const uint8_t* p, uint32_t count, GVtx* out) {
++// A vertex descriptor and format (VCD, VAT, matrix indices) compiled once into the list of what each vertex's bytes
++// hold, in stream order, with the destination in GVtx and the scale; the runtime then does no per-vertex decisions
++// about which attributes exist. Plans are cached by the registers that shape them (a few dozen in a match).
++struct DOp {
++    uint8_t mode, arr, fmt, n;      // 1 direct, 2 index8, 3 index16; array 0..11; component format; components
++    uint8_t col;                    // 0: floats, 1 + c: colour c
++    uint16_t dst;                   // byte offset in GVtx
++    uint16_t dsize;                 // direct size in the stream
++    uint32_t sub;                   // indexed: offset in the element (separate normal/binormal/tangent)
++    float sc;
++};
++struct Plan {
++    std::vector<DOp> ops;
++    std::vector<uint8_t> mtx;       // stream order: GVtx::mtx slots that have an index byte
++    VtxFmt f;                       // (A/B: decode_ref)
++    GVtx tmpl;                      // defaults: matrix indices, white colours, zeros
++    uint8_t flags;
++    int vsize;
++};
++struct PlanKey {
++    uint32_t r[7];
++    bool operator==(const PlanKey& o) const { return std::memcmp(r, o.r, sizeof r) == 0; }
++};
++struct PlanKeyHash {
++    size_t operator()(const PlanKey& k) const {
++        uint64_t h = 0;
++        for (uint32_t v : k.r) h = (h ^ v) * 0x9E3779B97F4A7C15ull, h ^= h >> 31;
++        return (size_t)h;
++    }
++};
++
++Plan build_plan(const VtxFmt& f) {
++    Plan pl{};
++    pl.f = f;
++    pl.vsize = vertex_size(f);
++    uint32_t pos = f.lo >> 9 & 3, nrm = f.lo >> 11 & 3, col[2] = {f.lo >> 13 & 3, f.lo >> 15 & 3};
++    pl.flags = (col[0] ? VTX_COL0 : 0) | (col[1] ? VTX_COL1 : 0) | (nrm ? VTX_NRM : 0) | (nrm && f.nbt ? VTX_NBT : 0);
++    for (int i = 0; i < 9; ++i) {
++        pl.tmpl.mtx[i] = f.mtx_default[i];
++        if (f.lo >> i & 1) pl.mtx.push_back((uint8_t)i);
++    }
++    std::memset(pl.tmpl.col, 255, sizeof pl.tmpl.col);     // a missing colour reads as white
++    auto add = [&](uint32_t mode, int arr, int fmt, int n, size_t dst, int esize, float sc, uint32_t sub = 0, int col_ = 0) {
++        DOp o{};
++        o.mode = (uint8_t)mode; o.arr = (uint8_t)arr; o.fmt = (uint8_t)fmt; o.n = (uint8_t)n; o.col = (uint8_t)col_;
++        o.dst = (uint16_t)dst; o.dsize = (uint16_t)(n * esize); o.sub = sub; o.sc = sc;
++        pl.ops.push_back(o);
++    };
++    if (pos) add(pos, 0, (int)f.pos_fmt, f.pos_n, offsetof(GVtx, pos), fmt_size(f.pos_fmt), f.pos_sc);
++    if (nrm) {
++        int nsz = fmt_size(f.nrm_fmt);
++        if (f.nbt && f.nidx3 && nrm != 1) {
++            size_t d[3] = {offsetof(GVtx, nrm), offsetof(GVtx, bin), offsetof(GVtx, tan)};
++            for (int j = 0; j < 3; ++j) add(nrm, 1, (int)f.nrm_fmt, 3, d[j], nsz, f.nrm_sc, (uint32_t)(j * 3 * nsz));
++        } else {
++            int n = f.nbt ? 3 : 1;      // nrm, bin, tan are consecutive floats in GVtx
++            add(nrm, 1, (int)f.nrm_fmt, 3 * n, offsetof(GVtx, nrm), nsz, f.nrm_sc);
++        }
++    }
++    for (int c = 0; c < 2; ++c)
++        if (col[c]) add(col[c], 2 + c, (int)f.col_fmt[c], 1, offsetof(GVtx, col) + 4 * c, col_size(f.col_fmt[c]), 1.0f, 0, 1 + c);
++    for (int t = 0; t < 8; ++t) {
++        uint32_t m = f.hi >> (2 * t) & 3;
++        if (m) add(m, 4 + t, (int)f.tc_fmt[t], f.tc_n[t], offsetof(GVtx, tc) + 8 * t, fmt_size(f.tc_fmt[t]), f.tc_sc[t]);
++    }
++    return pl;
++}
++
++const Plan& get_plan(int v) {
++    static std::unordered_map<PlanKey, Plan, PlanKeyHash> cache;
++    PlanKey k{{cp[0x50], cp[0x60], cp[0x70 + v], cp[0x80 + v], cp[0x90 + v], cp[0x30], cp[0x40]}};
++    auto it = cache.find(k);
++    if (it == cache.end()) it = cache.emplace(k, build_plan(vtx_fmt(v))).first;
++    return it->second;
++}
++
++inline void ld_comps(const uint8_t* q, float* d, int n, uint32_t fmt, float sc) {
++    switch (fmt) {
++    case 0: for (int i = 0; i < n; ++i) d[i] = q[i] * sc; break;
++    case 1: for (int i = 0; i < n; ++i) d[i] = (int8_t)q[i] * sc; break;
++    case 2: for (int i = 0; i < n; ++i) d[i] = be16(q + 2 * i) * sc; break;
++    case 3: for (int i = 0; i < n; ++i) d[i] = (int16_t)be16(q + 2 * i) * sc; break;
++    default:
++        for (int i = 0; i < n; ++i) { uint32_t u = be32(q + 4 * i); std::memcpy(&d[i], &u, 4); }
++    }
++}
++
++uint8_t decode_ref(const VtxFmt& f, const uint8_t* p, uint32_t count, GVtx* out);
++static const bool g_vtxref = std::getenv("WIIKIT_VTXREF") != nullptr;
++uint8_t decode_vertices(const Plan& pl, const uint8_t* p, uint32_t count, GVtx* out) {
++    if (g_vtxref) return decode_ref(pl.f, p, count, out);
++    const uint8_t* base[12];
++    uint32_t stride[12];
++    for (int a = 0; a < 12; ++a) { base[a] = host(virt(cp[0xA0 + a])); stride[a] = cp[0xB0 + a]; }
++    const DOp* ops = pl.ops.data();
++    const size_t nops = pl.ops.size();
++    for (uint32_t k = 0; k < count; ++k) {
++        GVtx& v = out[k];
++        std::memcpy(&v, &pl.tmpl, sizeof v);
++        for (uint8_t m : pl.mtx) v.mtx[m] = *p++;
++        uint8_t* vb = reinterpret_cast<uint8_t*>(&v);
++        for (size_t i = 0; i < nops; ++i) {
++            const DOp& o = ops[i];
++            const uint8_t* q;
++            if (o.mode == 1) { q = p; p += o.dsize; }
++            else {
++                uint32_t idx;
++                if (o.mode == 2) idx = *p++;
++                else { idx = be16(p); p += 2; }
++                q = base[o.arr] + idx * stride[o.arr] + o.sub;
++            }
++            if (o.col) read_col(q, o.fmt, vb + o.dst);
++            else ld_comps(q, reinterpret_cast<float*>(vb + o.dst), o.n, o.fmt, o.sc);
++        }
++    }
++    return pl.flags;
++}
++
++uint8_t decode_ref(const VtxFmt& f, const uint8_t* p, uint32_t count, GVtx* out) {
+     uint32_t pos = f.lo >> 9 & 3, nrm = f.lo >> 11 & 3, col[2] = {f.lo >> 13 & 3, f.lo >> 15 & 3};
+     uint8_t flags = (col[0] ? VTX_COL0 : 0) | (col[1] ? VTX_COL1 : 0) | (nrm ? VTX_NRM : 0) |
+                     (nrm && f.nbt ? VTX_NBT : 0);
+@@ -556,8 +718,8 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+     if (op >= 0x80 && op < 0xC0) {
+         if (n < 3) return 0;
+         uint32_t count = (uint32_t)p[1] << 8 | p[2];
+-        VtxFmt f = vtx_fmt(op & 7);
+-        size_t len = 3 + (size_t)count * vertex_size(f);
++        const Plan& pl = get_plan(op & 7);
++        size_t len = 3 + (size_t)count * pl.vsize;
+         if (n < len) return 0;
+         ++st.draws;
+         st.verts += count;
+@@ -586,10 +748,10 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+             uint8_t fl;
+             if (g_vperf_on) {
+                 auto t0 = std::chrono::steady_clock::now();
+-                fl = decode_vertices(f, p + 3, count, out);
++                fl = decode_vertices(pl, p + 3, count, out);
+                 g_vperf.vtx += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+             } else {
+-                fl = decode_vertices(f, p + 3, count, out);
++                fl = decode_vertices(pl, p + 3, count, out);
+             }
+             if (extend && rec[draw_hdr + 2] != fl) {      // other attributes: a draw of its own
+                 const uint8_t hdr[7] = {VC_DRAW, (uint8_t)(op & 0xF8), 0, 0, 0, 0, 0};
+@@ -611,6 +773,18 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
      return n;
  }
  
@@ -352,7 +506,7 @@ index f3b4379..ecfe132 100644
  void feed(const uint8_t* b, int n) {
      if (desync) return;
      stream.insert(stream.end(), b, b + n);
-@@ -626,6 +679,8 @@ void feed(const uint8_t* b, int n) {
+@@ -626,6 +800,8 @@ void feed(const uint8_t* b, int n) {
  }  // namespace
  
  static void submit_record(bool may_keep);
@@ -361,7 +515,7 @@ index f3b4379..ecfe132 100644
  
  void gx_trace_next_frame() { trace_next = true; }
  
-@@ -634,6 +689,7 @@ void gx_trace_next_frame() { trace_next = true; }
+@@ -634,6 +810,7 @@ void gx_trace_next_frame() { trace_next = true; }
  // record so far is handed over, and the renderer reads the EFB back once it
  // has drawn it; peeks read that copy until anything more is recorded.
  uint32_t gx_efb_peek(uint32_t a) {
@@ -369,7 +523,7 @@ index f3b4379..ecfe132 100644
      static std::mutex mx;
      static std::vector<uint32_t> argb, z;
      static uint64_t at = UINT64_MAX;
-@@ -699,6 +755,7 @@ static void encode_tex(uint32_t fmt, int w, int h, const uint8_t* rgba, uint8_t*
+@@ -699,6 +876,7 @@ static void encode_tex(uint32_t fmt, int w, int h, const uint8_t* rgba, uint8_t*
  }
  
  bool gx_copy_to_ram(uint32_t addr) {
@@ -377,7 +531,7 @@ index f3b4379..ecfe132 100644
      CopyRec rec_copy;
      bool known = false;
      hw_run_locked([&] {
-@@ -720,9 +777,86 @@ bool gx_copy_to_ram(uint32_t addr) {
+@@ -720,9 +898,91 @@ bool gx_copy_to_ram(uint32_t addr) {
      return true;
  }
  
@@ -386,6 +540,7 @@ index f3b4379..ecfe132 100644
 +// stays here and grows; past kRecLimit the game's thread waits in gx_submit_pending, outside the hardware lock, as
 +// video_submit used to make it.
 +static std::atomic<size_t> g_rec_bytes{0};
++static const size_t g_gpmax = std::getenv("WIIKIT_GXQUEUE") ? (size_t)std::atoi(std::getenv("WIIKIT_GXQUEUE")) : 2048;   // bursts
 +constexpr size_t kRecLimit = 48u << 20;
 +static void gp_submit() {
 +    g_rec_bytes = rec.size();
@@ -398,6 +553,9 @@ index f3b4379..ecfe132 100644
 +static void gp_set(int ph) { gp_phase = ph; gp_phase_t = std::chrono::steady_clock::now().time_since_epoch().count(); }
 +static void gp_main() {
 +    std::vector<Burst> batch;
++#ifdef _WIN32
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);   // the game's 0.5 s watchdog counts its wall time
++#endif
 +    if (std::getenv("WIIKIT_GXDEBUG")) std::thread([] {
 +        for (;;) {
 +            std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -424,6 +582,7 @@ index f3b4379..ecfe132 100644
 +            std::lock_guard<std::mutex> lk(gpq.mx);
 +            gpq.q.erase(gpq.q.begin(), gpq.q.begin() + (ptrdiff_t)batch.size());
 +        }
++        gpq.space.notify_all();
 +        os_raise();                                      // the read pointer moved: a breakpoint may be reached
 +        static std::atomic<uint64_t> parsed{0};
 +        static auto last = std::chrono::steady_clock::now();
@@ -464,13 +623,19 @@ index f3b4379..ecfe132 100644
  }
  
  // While the renderer is behind, the game's thread waits here; the console's
-@@ -753,7 +887,12 @@ static void submit_record(bool may_keep) {
+@@ -753,7 +1013,18 @@ static void submit_record(bool may_keep) {
      }
  }
  
 -void gx_submit_pending() { submit_record(true); }
 +void gx_submit_pending() {
 +    if (!g_gpthread) { submit_record(true); return; }
++    // The GP may lag the game by so much and no more (display lists and arrays are read when the GP parses them, and a
++    // game written for a GP that reads within microseconds may reuse them soon after): the writer waits for room.
++    if (!t_ppc || (t_ppc->msr & 0x8000u)) {
++        std::unique_lock<std::mutex> lk(gpq.mx);
++        while (gpq.q.size() > g_gpmax) gpq.space.wait_for(lk, std::chrono::milliseconds(2));
++    }
 +    // the renderer is far behind: the game waits here, as it did in video_submit (not with interrupts off)
 +    while (g_rec_bytes.load(std::memory_order_relaxed) > kRecLimit && (!t_ppc || (t_ppc->msr & 0x8000u)))
 +        std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -478,7 +643,7 @@ index f3b4379..ecfe132 100644
  
  // The write-gather pipe: CPU stores to 0xCC008000 collect in a 32-byte
  // buffer, and reach the FIFO in memory as 32-byte bursts, as on the console
-@@ -772,7 +911,7 @@ static void gp_run() {
+@@ -772,7 +1043,7 @@ static void gp_run() {
      if (!(cp_reg16[1] & 1)) return;
      size_t k = 0;
      while (k < held.size() && !(bp_enabled() && held[k].addr == bp_addr())) {
@@ -487,7 +652,7 @@ index f3b4379..ecfe132 100644
          ++k;
      }
      held.erase(held.begin(), held.begin() + (ptrdiff_t)k);
-@@ -788,13 +927,13 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+@@ -788,13 +1059,13 @@ void gx_pipe_burst(const uint8_t* b, int n) {
          else pi_wptr = (pi_wptr & PI_WRAP) | a;
      }
      if (!linked()) return;
@@ -503,7 +668,7 @@ index f3b4379..ecfe132 100644
      }
      if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
  }
-@@ -816,9 +955,9 @@ uint32_t gx_cp_read(uint32_t off, int size) {
+@@ -816,9 +1087,9 @@ uint32_t gx_cp_read(uint32_t off, int size) {
          uint32_t wp = pi_wptr & PI_ADDR;
          switch (o) {
          case 0x00:                                       // overflow, underflow, GP read idle, command idle, breakpoint
@@ -516,7 +681,7 @@ index f3b4379..ecfe132 100644
          case 0x34: return (uint16_t)wp;                  // write pointer
          case 0x36: return (uint16_t)(wp >> 16);
          case 0x38: return (uint16_t)gp_rptr();           // read pointer
-@@ -852,7 +991,8 @@ uint32_t gx_pe_read(uint32_t off, int) {
+@@ -852,7 +1123,8 @@ uint32_t gx_pe_read(uint32_t off, int) {
  void gx_pe_write(uint32_t off, uint32_t v, int) {
      if (off == 0x0A) {
          uint16_t clear = (uint16_t)(v & 0xC);            // status bits: write 1 to clear
@@ -526,7 +691,7 @@ index f3b4379..ecfe132 100644
      }
  }
  
-@@ -874,3 +1014,4 @@ void gx_report() {
+@@ -874,3 +1146,4 @@ void gx_report() {
             (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
             (unsigned long long)st.readbacks);
  }
