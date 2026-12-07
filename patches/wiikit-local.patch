@@ -32,6 +32,41 @@ index db1b158..5642c93 100644
                  data = name.startswith("@")
                  name = name.lstrip("@")
                  s = by_name.get(name)
+diff --git a/runtime/audio.cpp b/runtime/audio.cpp
+index 4050960..5b01223 100644
+--- a/runtime/audio.cpp
++++ b/runtime/audio.cpp
+@@ -61,13 +61,17 @@ void audio_init(bool enabled) {
+         if (dump) { wav_header(dump, 32000, 0); std::atexit(close_dump); }
+     }
+     if (!enabled) return;
+-    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "256");   // a small device buffer: ~5 ms
++    // WIIKIT_AUDIO_BUFFER=N: the device buffer in sample frames (default 256, ~5 ms).
++    // A larger one trades latency for safety against crackle when the game thread is late.
++    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::getenv("WIIKIT_AUDIO_BUFFER") ? std::getenv("WIIKIT_AUDIO_BUFFER") : "256");
+     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { rt_log("audio: %s", SDL_GetError()); return; }
+     SDL_AudioSpec spec = {SDL_AUDIO_S16, 2, 32000};
+     stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+     if (!stream) { rt_log("audio: no device: %s", SDL_GetError()); return; }
+     stream_rate = 32000;                             // paused until kTarget is queued
+-    rt_log("audio: %s", SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream)));
++    SDL_AudioSpec got = {}; int frames = 0;
++    SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &got, &frames);
++    rt_log("audio: %s (%d Hz, %d ch, %d frames)", SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream)), (int)got.freq, (int)got.channels, frames);
+ }
+ 
+ void audio_play(const uint8_t* be_rl, uint32_t frames, uint32_t rate) {
+@@ -116,6 +120,10 @@ void audio_play(const uint8_t* be_rl, uint32_t frames, uint32_t rate) {
+         return;
+     }
+     // hold the queue at kTarget: play faster when it grows, slower when it shrinks
++    // (WIIKIT_AUDIO_RATIO=0: leave the playback rate alone, to hear whether the
++    // constant small ratio changes are what buzzes)
++    static const bool ratio_ctl = !std::getenv("WIIKIT_AUDIO_RATIO") || std::atoi(std::getenv("WIIKIT_AUDIO_RATIO")) != 0;
++    if (!ratio_ctl) return;
+     smoothed += (q - smoothed) * 0.01;
+     double off = smoothed - kTarget, limit = std::fabs(off) > 0.01 ? 0.02 : 0.005;
+     float ratio = (float)std::clamp(1.0 + off * 0.25, 1.0 - limit, 1.0 + limit);
 diff --git a/runtime/ax.cpp b/runtime/ax.cpp
 index dc97745..5b388c8 100644
 --- a/runtime/ax.cpp
