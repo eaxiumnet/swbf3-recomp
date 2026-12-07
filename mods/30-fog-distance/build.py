@@ -24,7 +24,7 @@ ap.add_argument("--out", required=True)
 a = ap.parse_args()
 
 rc = Rescomp(a.data, os.path.join(HERE, "work"))
-res = rc.decompile(WAR)
+res = rc.decompile(WAR, stack=True)
 cur, out, done = None, [], []
 for ln in open(res, encoding="latin-1", newline="").read().splitlines(keepends=True):
     m = re.match(r"scene_descriptor_bf\s+(\w+)", ln)

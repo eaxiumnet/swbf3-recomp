@@ -10,8 +10,36 @@ project(swbf3_recomp C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Optimisation of everything (docs/perf.md): the build type's own flags come first, so these win. Release alone
+# gave -O1 here before; SWBF3_OPT=-O1 reproduces that. SWBF3_LTO=ON adds -flto (needs gcc-ar/gcc-ranlib as
+# CMAKE_AR/CMAKE_RANLIB, and drops -mbig-obj, which the LTO plugin cannot read).
+set(SWBF3_OPT "-O3" CACHE STRING "optimisation flag for all targets")
+option(SWBF3_LTO "link-time optimisation (gcc)" OFF)
+# SWBF3_PGO=gen: instrumented build (set SWBF3_PGO_DUMP=<s> when running: the profile is written then, since the
+# runtime ends with _Exit); then reconfigure the SAME build folder with SWBF3_PGO=use (the .gcda sit by the objects).
+set(SWBF3_PGO "" CACHE STRING "gen | use | empty")
+if(NOT MSVC)
+  add_compile_options(${SWBF3_OPT})
+  if(SWBF3_PGO STREQUAL "gen")
+    add_compile_options(-fprofile-generate)
+    add_link_options(-fprofile-generate)
+    add_compile_definitions(SWBF3_PGO_GEN)
+  elseif(SWBF3_PGO STREQUAL "use")
+    add_compile_options(-fprofile-use -fprofile-correction -Wno-missing-profile)
+    add_compile_definitions(SWBF3_PGO_GEN)   # same source as the gen build, or the profile does not match
+    add_link_options(-fprofile-generate)   # only for libgcov (__gcov_dump)
+  endif()
+  if(SWBF3_LTO)
+    add_compile_options(-flto=auto)
+    add_link_options(-flto=auto)
+  endif()
+endif()
+
 set(SWBF3_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/recomp" CACHE PATH "wiikit recompiler output")
 set(WIIKIT_RUNTIME "${CMAKE_CURRENT_SOURCE_DIR}/third_party/wiikit/runtime")
+# MEM2 size (wiikit mem.h; the console has 64 MiB)
+set(SWBF3_MEM2_SIZE "0x10000000" CACHE STRING "emulated MEM2 bytes")
+add_compile_definitions(WIIKIT_MEM2_SIZE=${SWBF3_MEM2_SIZE}u)
 
 if(NOT EXISTS "${SWBF3_GEN_DIR}/funcs.h")
   message(FATAL_ERROR "No generated code in ${SWBF3_GEN_DIR}: run tools/recomp_swbf3.py first")
@@ -25,7 +53,7 @@ if(MSVC)
   target_compile_options(recomp PRIVATE /bigobj /wd4102 /wd4101)
 else()
   target_compile_options(recomp PRIVATE -Wno-unused-label -Wno-unused-variable)
-  if(WIN32)
+  if(WIN32 AND NOT SWBF3_LTO)
     target_compile_options(recomp PRIVATE -Wa,-mbig-obj)
   endif()
 endif()
@@ -50,8 +78,11 @@ if(SDL3_FOUND)
   target_include_directories(wiikit_hw PUBLIC ${_rt})
   target_link_libraries(wiikit_hw PUBLIC SDL3::SDL3)
   if(NOT MSVC)
-    target_compile_options(wiikit_hw PRIVATE -g)      # host stacks in gdb when a boot hangs
-    target_compile_options(wiikit_core PRIVATE -g)
+    # -g: host stacks in gdb when a boot hangs. -O2 for the runtime (the GX
+    # decoder and texture hashing run on the game thread): the generated code
+    # stays at the build type's -O1 (its size makes -O2 slow to build)
+    target_compile_options(wiikit_hw PRIVATE -g -O2)
+    target_compile_options(wiikit_core PRIVATE -g -O2)
   endif()
   # The Vulkan backend (docs/renderer_plan.md): NVRHI, glslang and Vulkan-Headers in deps/
   # (tools/get_render_deps.sh). NVRHI's D3D12 backend does not build with MinGW (its
