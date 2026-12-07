@@ -97,6 +97,10 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
   * `--aniso N` on GX's linear-mip-linear samplers.
   * Fractional render scale is not done. EFB copies and their coordinates use the integer scale
     throughout.
+* **R3 (Vulkan only; 2026-12-07)**: the scene at a render scale and the HUD at the output scale,
+  camera and per-object motion vectors, jitter, and FSR 2/3/4 through the FidelityFX SDK 2.4.0.
+  `--upscale`, `--upscale-quality`, `--render-scale` (fractional, for the scene only). As built,
+  measured, and known issues: §3.0. DLSS and XeSS licences and path: §3.5.
 
 ## 1. Decision
 
@@ -188,6 +192,164 @@ The SDL event loop, input, keys file, pads, rumble and relative mouse stay in th
 never see a backend type.
 
 ## 3. Motion vectors and jitter for this game (R3)
+
+### 3.0 As built (R3, Vulkan only, 2026-12-07)
+
+What was built differs from the plan below in four places: no `VC_PASS` (the cut between scene
+and HUD is learned in the renderer), the camera travels in the FIFO, the hooks are not
+803E2784/803E5E64, and the palette is not double-buffered in play. The plan below is kept for
+the reasoning.
+
+**Options.** `--upscale fsr2|fsr3|fsr|linear|off` (`fsr` takes the DLL's newest upscaler; the
+digit picks a major version), `--upscale-quality quality|balanced|performance|ultra|native` (1.5,
+1.7, 2.0, 3.0 or 1 times smaller per axis than the output) and `--render-scale F` (the scene's
+scale of the 640 x 528 EFB, fractional, for example 1.33; it overrides the quality). `linear` is the same split with a bilinear upscale. Without `--upscale`
+nothing changes. MSAA is turned off when upscaling.
+
+**Targets.** The EFB at the output scale (`out_t`) and the scene at the render scale (`scene_t`,
+for example 853 x 704 for 1280 x 1056 at quality). The scene's EFB copies are taken from
+`scene_t` at its scale; read-backs and fog's screen range follow the target's scale.
+
+**Scene and HUD (step 1).** The renderer marks events: EFB copies to textures and ortho draws.
+A scene begins at the first perspective draw whose viewport and scissor cover the picture
+(at least 0.9 x 0.7 of it). At that point the EFB so far is blitted to `scene_t`. The scene
+ends at the event after the frame's last perspective draw, learned from the previous frame
+(`scene_cut`). The trace shows why: shadow passes (ortho, 448 x 448), about 430 perspective
+draws (the sky), two VIEW records, about 17,000 scene draws, then bloom copies (320 x 224,
+640 x 448), the composite and the ortho HUD. A menu whose 3D model is drawn into a box (a full
+viewport and a small scissor) is not a scene. At the scene's end, `scene_t` is upscaled into
+`out_t` (FSR, or a bilinear blit), depth is blitted with it, and the rest of the frame (bloom,
+composite, HUD) is drawn at the output scale.
+
+**Camera (step 2).** `swbf3_layer.cpp` overrides 803E2678, which copies the pass's camera
+rotation (camera to world, 3x4 with no translation at 80942EB8) to 80941560. After it runs,
+the layer writes an XF load to the host words 0x1060-0x106E (`XF_HOST_VIEW`, video.h): the 12
+rotation words, then the view's translation (eye space, 80942EE8). The data travels in order
+with the FIFO, so it stays correct when the GP runs a frame behind. The game draws relative to
+the camera. The view is the rotation transposed, with that translation. `rel = V_prev V_cur^-1`
+reprojects depth to last frame's pixel (`MV_FS`). If the camera moved over 50 units or turned
+over 60 degrees, the upscaler's history is reset.
+
+**Depth.** GX depth is `far + range * z_ndc`, with z_ndc in [-1, 0]. That is standard [0, 1],
+not reversed, not infinite, cleared to 1.0. FSR gets no inverted or infinite flags. Near and far
+come from the projection (`p5 / (p4 - 1)`, `p5 / p4`).
+
+**Jitter.** The FSR query gives the phase count and offset per frame (18 phases at quality,
+32 at performance). The vertex shader adds it to perspective draws only, as
+`clip.xy += j / |viewport half size| * clip.w`. The copies' quads and the HUD stay unjittered.
+The motion vectors are taken from unjittered positions, so `motionVectorScale` is (1, 1) and
+`previous = current + mv` in render pixels.
+
+**Per-object motion (step 4).** 803E2D30 loads a draw item's matrices with
+`GXLoadPosMtxIndx` (804A0D0C). The item comes from 803E29F8, called inside it before each item's
+loads. The palette is at `ctx = *0x80941320`, 0x54 bytes per entry. The half at +0x73800, which
+`ctx+0x8F84C` would pick, stayed 0 in every frame of a match. The palette is allocated anew each
+frame, so the layer keys a matrix by its item (+0, +4, +8 together) and its place in the item
+(the base +0xE, or the skinned block +0x10). Frames are counted by GXCopyDisp. Before each load,
+the layer writes last frame's value into a gx.cpp mailbox (XF host words 0x1070-0x107D: the
+index, 12 words, and a checksum of the current value as the CPU reads it). If the next indexed
+load from array A has that index and its words match the checksum, gx.cpp puts `VC_XFPREV`
+(addr, n, words) after its `VC_XF`. GL and wiikit's video.cpp skip that record.
+
+The Vulkan renderer keeps the previous words and one flag per XF row in its own words after the
+host range (`XV_*`). Any other load of the row clears the flag, and so does the XFB copy. The
+vertex shader computes last frame's eye position: from the previous matrix where the row is
+flagged, else `rel` times the current one, which is the camera's motion alone. Opaque,
+depth-writing perspective draws in the scene write `previous - current` (render pixels) to a
+second RG16F attachment. They use a variant of the fragment shader without the dual-source
+output, because Vulkan forbids a second attachment with dual-source blending. The motion pass
+takes that value where a draw wrote one, and reprojects depth elsewhere: the sky, translucent
+draws, particles.
+
+Checks:
+* With previous matrices off (`SWBF3_NO_PREVMTX`), the draws' motion equals the depth
+  reprojection to 0.001 px on the title.
+* In a match (`mvobj.py`, 40 dumped frames), the two differ on 2-5% of the picture: the player's
+  model, which moves with the camera, and other characters. There, the draws' motion predicts
+  the next frame with a mean error of 2.6-13.8 against 9-81 for the camera's (and 3.9-41 for
+  none).
+* The layer's statistics (`SWBF3_PALLOG`):
+  * no two loads of a frame shared a key in play; each of +0, +4, +8 alone does;
+  * 97% of loads had a previous value;
+  * gx.cpp refused 0 of about 1.75 million mailboxes.
+
+The title's ships and planet do not use the palette (about 2,500 palette loads in a title run).
+They get the camera's motion only.
+
+**FSR on Vulkan (step 3).** The FidelityFX SDK 2.4.0 (commit 7539ae8) ffx API is loaded at
+run time (`amd_fidelityfx_loader_vk.dll`, which loads `amd_fidelityfx_upscaler_vk.dll`). It runs
+on NVRHI's own VkDevice, queue and command buffer. The DLL offers 4.1.2, 3.1.6 and 2.3.4; on
+the RX 7900 XTX, `fsr` is FSR 4.1.2. The device enables the features FSR uses when present:
+16-bit types, shaderFloat16, and subgroup size control. `tools/get_render_deps.sh` and
+`tools/run.ps1` fetch only the API headers and the two DLLs (sparse checkout), and CMake copies
+the DLLs next to `wiiboot.exe`. The context is created with
+`FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE` and dispatched with `NON_LINEAR_COLOR_SRGB`. There
+is no reactive mask and no exposure texture (exposure is 1.0). `SWBF3_FSR_SHARPNESS` enables
+RCAS.
+
+Debugging:
+* `SWBF3_R3LOG`: the cut, camera and jitter, every 120 scenes.
+* `SWBF3_MV_DUMP=N`: colour PNGs and raw motion every N scenes.
+* `SWBF3_FSR_DEBUG` and `SWBF3_FSR_DEBUG_VIEW`: the SDK's checks and its debug view.
+* `SWBF3_NO_DRAWMV`, `SWBF3_NO_PREVMTX`, `SWBF3_NO_PALPREV`: turn step 4 off at three levels.
+
+**Measured** (RX 7900 XTX, output x2 = 1280 x 1056, minimised, other agents' games running):
+* Title:
+  * 60 fps in native, FSR 2 quality and FSR 2 performance.
+  * Renderer about 1.0 ms with FSR quality and 0.9 ms native. The FSR dispatch is inside that
+    figure.
+* Match, FSR 2 quality: 46 fps under heavy load (another run hit 59-60). Renderer 1.8 ms.
+* Image:
+  * HUD and title logo: as sharp as native, because they are drawn at the output scale.
+  * Scene: quality mode is close to native on static parts.
+  * Performance mode: softer.
+  * Moving ships on the title still trail with FSR, because they have camera motion only.
+* Known issues:
+  * FSR 2.3.4 shows the title's planet region about 15% darker than native: mean 80 against 94.
+    FSR 3.1.6 gives 92.5 and FSR 4.1.2 gives 93.7, so that is FSR 2.3.4. Neither the colourspace
+    flags nor alpha restored after the upscale changed it. Not explained.
+  * No reactive mask, so particles and translucent draws may ghost.
+  * The faction-select menu (a 3D background behind UI) was not checked after the scissor rule.
+
+**DLSS and XeSS** (not integrated): see §3.5.
+
+### 3.5 DLSS and XeSS: licences and the integration path (not integrated)
+
+Licence texts read on 2026-12-07. These are the clauses, not legal advice.
+
+* **DLSS** (`github.com/NVIDIA/DLSS`, LICENSE.txt: "NVIDIA RTX SDKs LICENSE", 14 March 2024).
+  * The SDK may be distributed in object code inside an application with "material additional
+    functionality" (s.1c, s.2a), but "not ... as a stand-alone product" (s.4b).
+  * "You may not use the SDK in any manner that would cause it to become subject to an open
+    source software license" (s.4e). So `nvngx_dlss.dll` can sit next to the exe in a release,
+    but it must not be committed or relicensed under the project's own licence.
+  * The supplement adds three duties:
+    * NVIDIA GPUs only (s.1).
+    * Notify NVIDIA before a commercial release (s.4).
+    * Attribution and NVIDIA marks on splash screens (s.7.1b).
+* **Streamline** (`github.com/NVIDIA-RTX/Streamline`): MIT-style for its own code. The DLSS
+  feature DLLs come from its GitHub releases and fall under the DLSS licence above.
+* **XeSS** (`github.com/intel/xess`, "Intel Simplified Software License", October 2022): binary
+  redistribution without modification, with the copyright notice and terms, and no reverse
+  engineering. `libxess.dll` ships next to the exe. Vulkan 1.1 is supported for XeSS-SR, per the
+  XeSS-SR developer guide 2.0. XeSS frame generation is DX12 only.
+* **Integration path.** It is the same shape as FSR here: the renderer already produces colour
+  at the render scale, D32 depth (standard, not reversed), unjittered RG16F motion in render
+  pixels, the jitter, and the camera's near, far and field of view.
+  * XeSS: `xessVKCreateContext` on NVRHI's VkInstance, VkPhysicalDevice and VkDevice. The
+    instance and device extensions are queried first (`xessVKGetRequiredInstanceExtensions` /
+    `...DeviceExtensions`). Then `xessVKInit`, and `xessVKExecute` on our command buffer, as
+    `fsr::dispatch` does.
+  * DLSS through Streamline on Vulkan, two options:
+    * `sl.interposer.dll` in place of `vulkan-1.dll`. SDL loads the Vulkan loader, so it would
+      have to be pointed at the interposer.
+    * Streamline's manual hooking (recommended by its guide). Then `slSetVulkanInfo` after
+      device creation, `slSetTag` for colour, depth, motion and output, `slSetConstants` for the
+      jitter, matrices and reset, and `slEvaluateFeature(kFeatureDLSS)` on our command buffer.
+  * Whether DLSS Super Resolution runs on Vulkan through Streamline is not stated on the
+    Streamline or DLSS guide pages that were read. Check the DLSS programming guide or the
+    release notes first.
+  * Neither DLL may be committed: they are fetched like the FidelityFX ones.
 
 Facts used [V unless tagged]: GX transforms with `clip = P × PosMtx[idx] × v`. PosMtx is
 model-to-eye. The vertex shader already reads the whole XF memory from a UBO (`XFMem`,
