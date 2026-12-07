@@ -102,4 +102,7 @@ class Bridge:
         except Exception:
             pass
         del self.sh
-        self.mm.close()
+        try:
+            self.mm.close()
+        except BufferError:          # a ctypes view still alive somewhere (a traceback's frame): the GC closes it
+            pass

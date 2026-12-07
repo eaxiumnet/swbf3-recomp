@@ -225,6 +225,39 @@ void census(PPCContext& c, RlShared& s) {
         for (int a = 0; a < kMaxAgents; ++a)
             if (g_agent[a].on && g_agent[a].prop == prop) o.flags |= 8;
     }
+    // Bots: the AI states that set a label (8000772C) lead to them: state+0xB4 = C (their human AI state
+    // machine component, CBFAIHumanStateMachineComponent), C+4 = T (the body), T+0xF0 its position (the bot
+    // probe's chain, docs/fixes.md #5). No health or team yet; positions that are not sane are flagged invalid
+    // (a pilot, a turret gunner, a body being freed).
+    {
+        std::unordered_map<uint32_t, const AiState*> bodies;
+        for (auto& [k, a] : g_ai)
+            if (guest_ptr(a.t) && !bodies.count(a.t)) bodies[a.t] = &a;
+        for (auto& [t, a] : bodies) {
+            if (m >= (uint32_t)kMaxSoldiers) break;
+            RlSoldier& o = s.sol[m++];
+            std::memset(&o, 0, sizeof o);
+            o.prop = t;
+            o.slot = 0xFFFFFFFFu;
+            o.team = -1;
+            o.ai_state = a->state;
+            o.flags = 4;
+            for (int k = 0; k < 3; ++k) o.pos[k] = ldf(t + 0xF0 + 4 * k);
+            bool sane = std::isfinite(o.pos[0]) && std::isfinite(o.pos[1]) && std::isfinite(o.pos[2]) &&
+                        std::fabs(o.pos[0]) < 5000 && std::fabs(o.pos[1]) < 5000 && std::fabs(o.pos[2]) < 5000 &&
+                        (o.pos[0] != 0 || o.pos[2] != 0);
+            if (sane) o.flags |= 16 | 1;
+            auto& tr = g_track[t];
+            if (sane && tr.frame && s.frame > tr.frame) {
+                float dt = (float)(s.frame - tr.frame) / 60.0f;
+                for (int k = 0; k < 3; ++k) o.vel[k] = (o.pos[k] - tr.pos[k]) / dt;
+                if (std::hypot(o.vel[0], o.vel[2]) > 40) std::memset(o.vel, 0, sizeof o.vel);   // a respawn, not a run
+            }
+            std::memcpy(tr.pos, o.pos, sizeof tr.pos);
+            tr.frame = s.frame;
+            std::snprintf(o.label, sizeof o.label, "%s", gstr(a->state + 0x74, 31).c_str());
+        }
+    }
     s.n_soldiers = m;
     s.match = m > 0;
     uint32_t k = 0;

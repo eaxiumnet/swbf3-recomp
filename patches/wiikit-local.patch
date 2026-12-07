@@ -393,7 +393,7 @@ index c544428..e2e8d05 100644
  // Returns the entry point, or 0 on failure.
  uint32_t mem_load_dol(const char* path);
 diff --git a/runtime/os.cpp b/runtime/os.cpp
-index 0030031..239067d 100644
+index 0030031..7051810 100644
 --- a/runtime/os.cpp
 +++ b/runtime/os.cpp
 @@ -25,6 +25,7 @@
@@ -404,7 +404,7 @@ index 0030031..239067d 100644
  #include <cstring>
  #include <map>
  #include <mutex>
-@@ -236,8 +237,20 @@ void hle_leave(PPCContext&) {
+@@ -236,8 +237,26 @@ void hle_leave(PPCContext&) {
  // ---- time ------------------------------------------------------------------------------------
  // The time base runs at a quarter of the bus clock: 60.75 MHz on the Wii,
  // 40.5 MHz on the GameCube.
@@ -422,14 +422,21 @@ index 0030031..239067d 100644
 +int64_t host_ns() {
 +    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 +}
++// fast mode's rate (WIIKIT_FAST_SCALE, default 1): guest seconds per host second while the guest computes.
++// Below 1 a frame's work counts for less guest time, so a frame on a slow or loaded host still ends before
++// the next retrace and the game's step stays one field (the waits are skipped either way).
++double g_scale = 1.0;
++double rate() { return g_fast.load(std::memory_order_relaxed) ? g_scale : 1.0; }
++int64_t scaled_ns() { return (int64_t)((double)host_ns() * rate()); }
 +extern std::atomic<bool> g_idle_waiting;
  std::atomic<int64_t> g_tb_offset{0};
  std::mutex g_clock_mx;                           // the decrementer's state
  bool g_dec_armed = false;
-@@ -293,6 +306,15 @@ void clock_sleep(Clock::time_point wake) {
+@@ -293,7 +312,16 @@ void clock_sleep(Clock::time_point wake) {
      for (;;) {
          auto left = wake - Clock::now();
          if (left <= nanoseconds(0) || g_kick.exchange(false)) return;
+-        if (left > clock_margin + microseconds(100)) clock_block(duration_cast<nanoseconds>(left - clock_margin));
 +        if (g_paused.load()) { clock_block(milliseconds(1)); continue; }
 +        // fast mode: the guest only waits for an interrupt, so its time jumps
 +        // to the next event (ppc_idle kicks the clock when it starts waiting)
@@ -439,10 +446,11 @@ index 0030031..239067d 100644
 +            g_skipped_total += d;
 +            return;
 +        }
-         if (left > clock_margin + microseconds(100)) clock_block(duration_cast<nanoseconds>(left - clock_margin));
++        if (left > clock_margin + microseconds(100)) clock_block(duration_cast<nanoseconds>((left - clock_margin) / rate()));
          else std::this_thread::yield();
      }
-@@ -439,6 +461,7 @@ void ppc_idle(PPCContext& c) {
+ }
+@@ -439,6 +467,7 @@ void ppc_idle(PPCContext& c) {
      if (c.msr & MSR_EE) hw_cpu_idle();
      if (!g_ppc_pending.load(std::memory_order_relaxed) && (c.msr & MSR_EE)) {
          g_idle_waiting.store(true, std::memory_order_seq_cst);
@@ -450,26 +458,32 @@ index 0030031..239067d 100644
          if (!g_ppc_pending.load(std::memory_order_seq_cst)) idle_wait();
          g_idle_waiting.store(false, std::memory_order_relaxed);
      }
-@@ -466,8 +489,34 @@ void ppc_unimplemented(PPCContext& c, uint32_t addr, const char* what) {
+@@ -466,8 +495,41 @@ void ppc_unimplemented(PPCContext& c, uint32_t addr, const char* what) {
      rt_die("%s at %s", what, rt_name(addr).c_str());
  }
  
 +GuestClock::time_point GuestClock::now() {
-+    int64_t ns = g_paused.load() ? g_frozen_ns.load() : host_ns() + g_skip_ns.load();
++    int64_t ns = g_paused.load() ? g_frozen_ns.load() : scaled_ns() + g_skip_ns.load();
 +    return time_point(std::chrono::duration_cast<duration>(std::chrono::nanoseconds(ns)));
 +}
 +void os_clock_pause(bool on) {
 +    if (on == g_paused.load()) return;
 +    if (on) {
-+        g_frozen_ns = host_ns() + g_skip_ns.load();
++        g_frozen_ns = scaled_ns() + g_skip_ns.load();
 +        g_paused = true;
 +    } else {
-+        g_skip_ns = g_frozen_ns.load() - host_ns();   // before g_paused: no reader sees time go back
++        g_skip_ns = g_frozen_ns.load() - scaled_ns();   // before g_paused: no reader sees time go back
 +        g_paused = false;
 +    }
 +    clock_kick();
 +}
-+void os_set_fast(bool on) { g_fast = on; clock_kick(); }
++void os_set_fast(bool on) {
++    if (on == g_fast.load()) return;
++    int64_t now = scaled_ns() + g_skip_ns.load();   // guest time goes on from here at the new rate
++    g_fast = on;
++    if (!g_paused.load()) g_skip_ns = now - scaled_ns();
++    clock_kick();
++}
 +void os_guest_spin_wait() {
 +    if (!g_fast.load(std::memory_order_relaxed)) return;
 +    if (!g_spin_wait.exchange(true)) clock_kick();   // one kick per skip: a stream of kicks would keep
@@ -481,7 +495,8 @@ index 0030031..239067d 100644
 +
  void os_install() {
      g_t0 = Clock::now();
-+    if (const char* f = std::getenv("WIIKIT_FAST")) g_fast = std::atoi(f) != 0;
++    if (const char* f = std::getenv("WIIKIT_FAST_SCALE")) g_scale = std::max(0.01, std::min(1.0, std::atof(f)));
++    if (const char* f = std::getenv("WIIKIT_FAST")) os_set_fast(std::atoi(f) != 0);
  #ifdef _WIN32
      timeBeginPeriod(1);
      // Out of the foreground Windows 11 may throttle the process (EcoQoS) and

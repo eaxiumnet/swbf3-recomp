@@ -22,9 +22,9 @@ class Swbf3Env(gym.Env):
     metadata = {'render_modes': []}
 
     def __init__(self, name='rl0', obs=None, act=None, reward=None, done=(), setter=None, frame_skip=4, fast=True,
-                 exe=launch.EXE, script=launch.TATOOINE, extra_env=None, boot_timeout=400.0, log=False):
+                 fast_scale=1.0, exe=launch.EXE, script=launch.TATOOINE, extra_env=None, boot_timeout=400.0, log=False):
         self.name, self.obs_builder, self.parser, self.reward_fn = name, obs, act, reward
-        self.dones, self.setter, self.frame_skip, self.fast = list(done), setter, frame_skip, fast
+        self.dones, self.setter, self.frame_skip, self.fast, self.fast_scale = list(done), setter, frame_skip, fast, fast_scale
         self.exe, self.script, self.extra_env, self.boot_timeout, self.log = exe, script, extra_env or {}, boot_timeout, log
         self.observation_space, self.action_space = obs.space, act.space
         self.proc = self.br = self.state = None
@@ -63,7 +63,9 @@ class Swbf3Env(gym.Env):
         t0 = time.monotonic()
         self.br = B.Bridge(self.name)
         self.br.configure(lockstep=False, frame_skip=self.frame_skip, fast=False)   # menus at real time
-        env = {'SWBF3_RL': self.name, **self.extra_env}
+        # fast clock rate: guest seconds per host second of computing (os.cpp). Below 1 a step stays one field
+        # on a loaded host, but measured slower overall (docs/rlgym.md): 1 by default
+        env = {'SWBF3_RL': self.name, 'WIIKIT_FAST_SCALE': str(self.fast_scale), **self.extra_env}
         if self.log:
             env['SWBF3_RL_LOG'] = '1'
         d = launch.make_run_dir(self.name)
@@ -133,8 +135,16 @@ class Swbf3Env(gym.Env):
         a = self.br.sh.act[0]
         a.slot, a.wii_buttons = B.SLOT_LOCAL, 0
         self.parser.parse(action, a)
-        self._advance()
         prev = self.state
+        try:
+            self._advance()
+        except TimeoutError:                        # the game froze mid-match: end the episode, boot again on reset
+            print(f'swbf3gym: {self.name}: no frame for 60 s; restarting', flush=True)
+            self.timing['freezes'] = self.timing.get('freezes', 0) + 1
+            self.proc.kill()
+            self.br.close()
+            self.proc = self.br = None
+            return self.obs_builder.build(prev, self.last_action), 0.0, False, True, {'frozen': True}
         self.state = GameState.read(self.br.sh, prev.step + 1, prev.goal)
         if self.state.agent is None:                # the local player has no soldier this frame (dead, between lives)
             self.state.agent = prev.agent

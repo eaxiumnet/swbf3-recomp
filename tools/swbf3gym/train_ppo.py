@@ -1,6 +1,6 @@
 """Smoke test and tiny PPO sanity run on the 'move to a goal' toy task.
 
-    py tools/swbf3gym/train_ppo.py random [steps]            # random policy: the loop works, speed
+    py tools/swbf3gym/train_ppo.py random [steps] [name]     # random policy: the loop works, speed
     py tools/swbf3gym/train_ppo.py ppo [timesteps] [n_envs]   # PPO (stable-baselines3), then an evaluation
 
 Task: the agent (the local player, on foot) gets a goal 6-12 m away at a random bearing; observation: the goal
@@ -18,10 +18,12 @@ from swbf3gym import components as K, env as E  # noqa: E402
 
 
 def make(name, log=False):
+    import os
     act = K.MoveParser()
     return E.Swbf3Env(name, obs=K.GoalObs(2), act=act, reward=K.GoalProgressReward(),
                       done=[K.GoalReachedCondition(1.5), K.AgentDeadCondition(), K.TimeoutCondition(150)],
-                      setter=K.RandomGoalSetter(6, 12), frame_skip=4, log=log)
+                      setter=K.RandomGoalSetter(6, 12), frame_skip=4, log=log,
+                      fast_scale=float(os.environ.get('BF3RL_SCALE', '1')))
 
 
 def run_episodes(env, policy, n):
@@ -42,8 +44,8 @@ def run_episodes(env, policy, n):
             'mean_len': round(float(np.mean(lens)), 1)}
 
 
-def random_test(steps=600):
-    env = make('rand0')
+def random_test(steps=600, name='rand0'):
+    env = make(name)
     try:
         t0 = time.monotonic()
         obs, _ = env.reset(seed=0)
@@ -62,6 +64,7 @@ def random_test(steps=600):
         out = {'boot_to_first_obs_s': round(boot, 1), **{k: round(v, 2) for k, v in env.timing.items()},
                'steps': n, 'episodes': eps, 'game_s': round(g1 - g0, 2), 'wall_s': round(w1 - w0, 2),
                'speed_x_realtime': round((g1 - g0) / (w1 - w0), 2), 'steps_per_s': round(n / (w1 - w0), 1),
+               'game_fps': round(4 * n / max(g1 - g0, 1e-6), 1),
                'episode_reset_s_mean': round(float(np.mean(resets)), 4) if resets else None}
         print(json.dumps(out, indent=1), flush=True)
         return out
@@ -99,6 +102,6 @@ def ppo(timesteps=20000, n_envs=1):
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else 'random'
     if cmd == 'random':
-        random_test(int(sys.argv[2]) if len(sys.argv) > 2 else 600)
+        random_test(int(sys.argv[2]) if len(sys.argv) > 2 else 600, sys.argv[3] if len(sys.argv) > 3 else 'rand0')
     else:
         ppo(int(sys.argv[2]) if len(sys.argv) > 2 else 20000, int(sys.argv[3]) if len(sys.argv) > 3 else 1)
