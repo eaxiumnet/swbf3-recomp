@@ -12,8 +12,12 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
   41 programs and an identical-looking title frame (**title only**: menus, a match and the HUD
   were not checked on the split build). Not exercised by that boot: EFB/copy
   read-back (the game made 0 peeks).
-* **R1 (b) Vulkan backend: the default** (`src/render/video_vk.cpp`). `--renderer gl` selects GL,
-  and GL is also used when no GPU has Vulkan 1.3 with dual-source blending (`vulkan_usable()`). It
+* **R1 (b) Vulkan backend: opt-in with `--renderer vulkan`** (`src/render/video_vk.cpp`). GL is the
+  default again: on a machine loaded with parallel runs, Vulkan matches ran at 8-13 fps (GL about 45)
+  with a 341 ms present stall that set off the game's GPU-crash recovery. Vulkan becomes the default
+  again once it matches GL under load (persistent pipeline cache, pipelines made off the game thread,
+  a present that does not block). `vulkan_usable()` checks for Vulkan 1.3 with dual-source
+  blending. It
   uses NVRHI 648f745 and glslang eadc336 with Vulkan-Headers v1.4.352, all fetched into
   `deps/` (git-ignored) by `tools/get_render_deps.sh` and built by our CMake when present. The script
   also applies `patches/nvrhi-swbf3.patch`, which adds the sampler LOD range and Vulkan logic ops.

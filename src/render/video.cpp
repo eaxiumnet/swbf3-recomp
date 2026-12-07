@@ -722,9 +722,9 @@ void video_retrace() {
 void video_run(const char* title) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) rt_die("video: SDL_Init: %s", SDL_GetError());
 #ifdef SWBF3_VULKAN
-    // Vulkan by default, GL where it cannot run (or with --renderer gl)
-    if (opt.renderer == "vulkan" || (opt.renderer.empty() && vulkan_usable())) be = render_backend_vulkan(opt);
-    else if (opt.renderer.empty()) rt_log("video: no usable Vulkan GPU, using GL");
+    // GL by default; Vulkan with --renderer vulkan, until it holds up as well as GL on a loaded machine
+    // (pipeline creation and present stalls seen there: docs/renderer_plan.md R1)
+    if (opt.renderer == "vulkan") be = render_backend_vulkan(opt);
 #endif
     if (!be && !opt.renderer.empty() && opt.renderer != "gl") rt_die("video: no renderer '%s' in this build (gl%s)", opt.renderer.c_str(),
 #ifdef SWBF3_VULKAN

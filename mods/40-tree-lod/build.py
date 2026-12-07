@@ -21,7 +21,7 @@ ap.add_argument("--out", required=True)
 a = ap.parse_args()
 
 rc = Rescomp(a.data, os.path.join(HERE, "work"))
-res = rc.decompile("gendata/bf/mgrsetup/detailgeommgr.war")
+res = rc.decompile("gendata/bf/mgrsetup/detailgeommgr.war", stack=True, install_as="data/bf/mgrsetup/detailgeommgr.war")
 cur, out, n = None, [], 0
 for ln in open(res, encoding="latin-1", newline="").read().splitlines(keepends=True):
     m = re.match(r"\s*detailGeom\s+(\w+)", ln)
