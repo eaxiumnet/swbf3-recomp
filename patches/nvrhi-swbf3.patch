@@ -1,0 +1,86 @@
+diff --git a/include/nvrhi/nvrhi.h b/include/nvrhi/nvrhi.h
+index b8eb4c1..9823207 100644
+--- a/include/nvrhi/nvrhi.h
++++ b/include/nvrhi/nvrhi.h
+@@ -1092,7 +1092,10 @@ namespace nvrhi
+ 
+         RenderTarget targets[c_MaxRenderTargets];
+         bool alphaToCoverageEnable = false;
++        bool logicOpEnable = false;   // Vulkan only: replaces blending on integer and UNORM targets
++        uint8_t logicOp = 3;          // a VkLogicOp (3: copy)
+ 
++        constexpr BlendState& setLogicOp(bool enable, uint8_t op) { logicOpEnable = enable; logicOp = op; return *this; }
+         constexpr BlendState& setRenderTarget(uint32_t index, const RenderTarget& target) { targets[index] = target; return *this; }
+         constexpr BlendState& setAlphaToCoverageEnable(bool enable) { alphaToCoverageEnable = enable; return *this; }
+         constexpr BlendState& enableAlphaToCoverage() { alphaToCoverageEnable = true; return *this; }
+@@ -1102,7 +1105,7 @@ namespace nvrhi
+ 
+         constexpr bool operator ==(const BlendState& other) const
+         {
+-            if (alphaToCoverageEnable != other.alphaToCoverageEnable)
++            if (alphaToCoverageEnable != other.alphaToCoverageEnable || logicOpEnable != other.logicOpEnable || logicOp != other.logicOp)
+                 return false;
+ 
+             for (uint32_t i = 0; i < c_MaxRenderTargets; ++i)
+@@ -1323,6 +1326,8 @@ namespace nvrhi
+         Color borderColor = 1.f;
+         float maxAnisotropy = 1.f;
+         float mipBias = 0.f;
++        float minLod = 0.f;
++        float maxLod = 1000.f;
+ 
+         bool minFilter = true;
+         bool magFilter = true;
+@@ -1335,6 +1340,7 @@ namespace nvrhi
+         SamplerDesc& setBorderColor(const Color& color) { borderColor = color; return *this; }
+         SamplerDesc& setMaxAnisotropy(float value) { maxAnisotropy = value; return *this; }
+         SamplerDesc& setMipBias(float value) { mipBias = value; return *this; }
++        SamplerDesc& setLodRange(float min, float max) { minLod = min; maxLod = max; return *this; }
+         SamplerDesc& setMinFilter(bool enable) { minFilter = enable; return *this; }
+         SamplerDesc& setMagFilter(bool enable) { magFilter = enable; return *this; }
+         SamplerDesc& setMipFilter(bool enable) { mipFilter = enable; return *this; }
+diff --git a/src/d3d12/d3d12-device.cpp b/src/d3d12/d3d12-device.cpp
+index 3c85cb0..958f0fa 100644
+--- a/src/d3d12/d3d12-device.cpp
++++ b/src/d3d12/d3d12-device.cpp
+@@ -646,8 +646,8 @@ namespace nvrhi::d3d12
+         m_d3d12desc.BorderColor[1] = m_Desc.borderColor.g;
+         m_d3d12desc.BorderColor[2] = m_Desc.borderColor.b;
+         m_d3d12desc.BorderColor[3] = m_Desc.borderColor.a;
+-        m_d3d12desc.MinLOD = 0;
+-        m_d3d12desc.MaxLOD = D3D12_FLOAT32_MAX;
++        m_d3d12desc.MinLOD = m_Desc.minLod;
++        m_d3d12desc.MaxLOD = m_Desc.maxLod;
+     }
+     
+     void Sampler::createDescriptor(size_t descriptor) const
+diff --git a/src/vulkan/vulkan-graphics.cpp b/src/vulkan/vulkan-graphics.cpp
+index 2ef4512..ea97498 100644
+--- a/src/vulkan/vulkan-graphics.cpp
++++ b/src/vulkan/vulkan-graphics.cpp
+@@ -383,7 +383,9 @@ namespace nvrhi::vulkan
+ 
+         auto colorBlend = vk::PipelineColorBlendStateCreateInfo()
+                             .setAttachmentCount(uint32_t(colorBlendAttachments.size()))
+-                            .setPAttachments(colorBlendAttachments.data());
++                            .setPAttachments(colorBlendAttachments.data())
++                            .setLogicOpEnable(blendState.logicOpEnable)
++                            .setLogicOp(vk::LogicOp(blendState.logicOp));
+ 
+         pso->usesBlendConstants = blendState.usesConstantColor(uint32_t(fbinfo.colorFormats.size()));
+ 
+diff --git a/src/vulkan/vulkan-texture.cpp b/src/vulkan/vulkan-texture.cpp
+index a5cc6fe..1aca85e 100644
+--- a/src/vulkan/vulkan-texture.cpp
++++ b/src/vulkan/vulkan-texture.cpp
+@@ -867,8 +867,8 @@ namespace nvrhi::vulkan
+                             .setMaxAnisotropy(anisotropyEnable ? desc.maxAnisotropy : 1.f)
+                             .setCompareEnable(desc.reductionType == SamplerReductionType::Comparison)
+                             .setCompareOp(vk::CompareOp::eLess)
+-                            .setMinLod(0.f)
+-                            .setMaxLod(std::numeric_limits<float>::max())
++                            .setMinLod(desc.minLod)
++                            .setMaxLod(desc.maxLod)
+                             .setBorderColor(pickSamplerBorderColor(desc));
+ 
+         vk::SamplerReductionModeCreateInfoEXT samplerReductionCreateInfo;

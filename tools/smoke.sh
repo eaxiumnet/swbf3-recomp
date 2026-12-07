@@ -10,11 +10,11 @@ RUN=${RUN:-$REPO/../SWBF3_work/recomp/run}
 OUT=$RUN/smoke
 P="@-0.95,-0.95"   # the pointer parked off the menus, so the real mouse can't hover one
 export SWBF3_SCRIPT="10:A+B$P:0.4;14:A$P:0.2;18:A$P:0.2;21:DOWN$P:0.15;22:DOWN$P:0.15;23:A$P:0.2;26:DOWN$P:0.15;27:A$P:0.2;31:Z$P:0.3;34:DOWN$P:0.15;35:A$P:0.2;110:A$P:0.2;116:A$P:0.2;122:A$P:0.2;128:A$P:0.2"
-export WIIKIT_PERF=1 WIIKIT_AUDIODUMP=$OUT/audio.wav
+export WIIKIT_NOFOCUS=1 WIIKIT_PERF=1 WIIKIT_AUDIODUMP=$OUT/audio.wav
 export PATH=/c/ProgramData/mingw64/mingw64/bin:$PATH
 cd "$RUN" || exit 1
 rm -rf "$OUT"; mkdir -p "$OUT/frames"
-"$REPO/build/cmake-gcc/wiiboot.exe" extract --nand nand --fonts fonts --keys "$REPO/config/keys.txt" --overrides "$REPO/config/overrides.txt" \
+"${EXE:-$REPO/build/cmake-gcc/wiiboot.exe}" extract --nand nand --fonts fonts --keys "$REPO/config/keys.txt" --overrides "$REPO/config/overrides.txt" \
     --symbols "$REPO/build/recomp/symbols.tsv" --window 1280x720 --dump "$OUT/frames" --dump-every 600 \
     --quit-after "$SECS" > "$OUT/smoke.log" 2>&1
 grep -E "^perf:" "$OUT/smoke.log" | tail -3

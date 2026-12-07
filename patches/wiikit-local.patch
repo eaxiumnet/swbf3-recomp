@@ -50,12 +50,42 @@ index dc97745..5b388c8 100644
  void ax_command_list(uint32_t addr) {
      if (g_gamecube) return gc_command_list(addr);
 diff --git a/runtime/boot.cpp b/runtime/boot.cpp
-index 3941f3b..4301c35 100644
+index 3941f3b..f18f782 100644
 --- a/runtime/boot.cpp
 +++ b/runtime/boot.cpp
-@@ -92,20 +92,20 @@ uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
+@@ -46,9 +46,15 @@ uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
+     std::vector<uint8_t> bi2 = slurp(root + "/sys/bi2.bin"), tmd = slurp(root + "/tmd.bin");
+     const std::vector<uint8_t>& fst = disc_fst();
+ 
+-    // BI2 and the FST at the top of MEM1; the arena ends below them
++    // BI2 and the FST at the top of MEM1; the arena ends below them. A Wii
++    // FST bigger than a disc's (a host tree of loose files: MBs) goes to the
++    // top of the MEM2 arena instead, so MEM1 keeps a console's arena
+     const uint32_t bi2_addr = 0x817FE000;
+-    const uint32_t fst_addr = (bi2_addr - (uint32_t)fst.size()) & ~0x1Fu;
++    const bool fst_in_mem2 = !g_gamecube && fst.size() > 0x40000;
++    const uint32_t mem2_arena_end = fst_in_mem2 ? (WIIKIT_MEM2_END - 0xA20000u - (uint32_t)fst.size()) & ~0x1Fu
++                                                : WIIKIT_MEM2_END - 0xA20000u;
++    const uint32_t fst_addr = fst_in_mem2 ? mem2_arena_end : (bi2_addr - (uint32_t)fst.size()) & ~0x1Fu;
++    const uint32_t mem1_arena_end = fst_in_mem2 ? bi2_addr : fst_addr;
+     mem_write(bi2_addr, bi2.data(), std::min<size_t>(bi2.size(), 0x2000));
+     mem_write(fst_addr, fst.data(), fst.size());
+ 
+@@ -58,7 +64,7 @@ uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
+     st32(0x80000028, 0x01800000);                  // MEM1 size
+     st32(0x8000002C, g_gamecube ? 0x00000003 : 0x00000023);   // board: retail GameCube (HW2), retail Wii
+     st32(0x80000030, 0);                           // arena low: the linker's
+-    st32(0x80000034, fst_addr);                    // arena high
++    st32(0x80000034, mem1_arena_end);              // arena high
+     st32(0x80000038, fst_addr);                    // FST
+     st32(0x8000003C, be32(&boot[0x42C]) << shift); // FST maximum size
+     // video: the disc's region, as Dolphin boots it. A PAL game asks VI for
+@@ -90,22 +96,22 @@ uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
+     st32(0x80003104, 0x01800000);                  // MEM1 simulated size
+     st32(0x80003108, 0x81800000);                  // MEM1 end
      st32(0x8000310C, 0);                           // MEM1 arena begin
-     st32(0x80003110, fst_addr);                    // MEM1 arena end
+-    st32(0x80003110, fst_addr);                    // MEM1 arena end
++    st32(0x80003110, mem1_arena_end);              // MEM1 arena end
      st32(0x80003114, 0xDEADBEEF);
 -    st32(0x80003118, 0x04000000);                  // MEM2 physical size
 -    st32(0x8000311C, 0x04000000);                  // MEM2 simulated size
@@ -65,7 +95,7 @@ index 3941f3b..4301c35 100644
 +    st32(0x80003120, WIIKIT_MEM2_END - 0xA00000u);                  // MEM2 end
      st32(0x80003124, 0x90000800);                  // MEM2 arena begin
 -    st32(0x80003128, 0x935E0000);                  // MEM2 arena end
-+    st32(0x80003128, WIIKIT_MEM2_END - 0xA20000u);                  // MEM2 arena end
++    st32(0x80003128, mem2_arena_end);                  // MEM2 arena end
      st32(0x8000312C, 0xDEADBEEF);
 -    st32(0x80003130, 0x935E0000);                  // IPC buffer
 -    st32(0x80003134, 0x93600000);
@@ -164,10 +194,18 @@ index d0baebf..3ee42ef 100644
          std::fprintf(out, "  %08X  %s\n", lr, rt_name(lr).c_str());
          sp = next;
 diff --git a/runtime/disc.cpp b/runtime/disc.cpp
-index 356b1e4..5ae4cf2 100644
+index 356b1e4..c3d7245 100644
 --- a/runtime/disc.cpp
 +++ b/runtime/disc.cpp
-@@ -65,7 +65,13 @@ void walk(const std::string& root) {
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <cstring>
+ #include <map>
++#include <mutex>
+ #include <vector>
+ #ifndef _WIN32
+ #define _fseeki64 fseeko
+@@ -65,7 +66,13 @@ void walk(const std::string& root) {
          while (i >= stack.back().first) stack.pop_back();
          std::string name = names + (be32(e) & 0xFFFFFF);
          if (e[0]) stack.push_back({be32(e + 8), stack.back().second + name + "/"});
@@ -182,7 +220,16 @@ index 356b1e4..5ae4cf2 100644
      }
  }
  
-@@ -97,6 +103,12 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
+@@ -89,6 +96,8 @@ bool disc_open(const char* dir) {
+ }
+ 
+ size_t disc_read(uint64_t off, void* dst, size_t n) {
++    static std::mutex mu;                            // the emulated DI and a game layer's native reads share the handle cache
++    std::lock_guard<std::mutex> lk(mu);
+     uint8_t* out = static_cast<uint8_t*>(dst);
+     std::memset(out, 0, n);
+     auto it = std::upper_bound(g_regions.begin(), g_regions.end(), off,
+@@ -97,6 +106,12 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
      for (; it != g_regions.end() && it->off < off + n; ++it) {
          uint64_t a = std::max(off, it->off), b = std::min(off + n, it->off + it->size);
          if (a >= b) continue;
@@ -195,7 +242,7 @@ index 356b1e4..5ae4cf2 100644
          FILE*& f = g_files[it->path];
          // WIIKIT_DISCLOG=1: each file when first read; =all: every read
          static const char* log = std::getenv("WIIKIT_DISCLOG");
-@@ -106,7 +118,7 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
+@@ -106,7 +121,7 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
              if (log && std::strcmp(log, "all")) rt_log("disc: %s", it->path.c_str());
              f = std::fopen(it->path.c_str(), "rb");
          }
@@ -205,7 +252,7 @@ index 356b1e4..5ae4cf2 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..5a56904 100644
+index f3b4379..2a311f3 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
 @@ -21,6 +21,7 @@
@@ -235,7 +282,203 @@ index f3b4379..5a56904 100644
  }
  
  // ---- the record ------------------------------------------------------------------------------
-@@ -794,7 +796,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+@@ -142,6 +144,19 @@ void flush(bool force) {
+ uint64_t hash_mem(const uint8_t* p, size_t n) {
+     uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+     size_t i = 0;
++    // four independent lanes first: one multiply chain was the game thread's
++    // top cost (textures are hashed again after each GXInvalidateTexAll)
++    if (n >= 32) {
++        uint64_t l[4] = {h, h ^ 0xC2B2AE3D27D4EB4Full, h ^ 0x165667B19E3779F9ull, h ^ 0x27D4EB2F165667C5ull};
++        for (; i + 32 <= n; i += 32)
++            for (int k = 0; k < 4; ++k) {
++                uint64_t w;
++                std::memcpy(&w, p + i + 8 * k, 8);
++                l[k] = (l[k] ^ w) * 0xFF51AFD7ED558CCDull;
++                l[k] ^= l[k] >> 29;
++            }
++        h = l[0] ^ (l[1] * 3) ^ (l[2] * 5) ^ (l[3] * 7);
++    }
+     for (; i + 8 <= n; i += 8) {
+         uint64_t w;
+         std::memcpy(&w, p + i, 8);
+@@ -387,46 +402,117 @@ const uint8_t* fetch(uint32_t mode, int arr, int size, const uint8_t*& p, uint32
+     return host(virt(cp[0xA0 + arr] + idx * cp[0xB0 + arr] + sub));
+ }
+ 
+-uint8_t decode_vertices(const VtxFmt& f, const uint8_t* p, uint32_t count, GVtx* out) {
++// A vertex descriptor and format (VCD, VAT, matrix indices) compiled once into the list of what each vertex's bytes
++// hold, in stream order, with the destination in GVtx and the scale; the runtime then does no per-vertex decisions
++// about which attributes exist. Plans are cached by the registers that shape them (a few dozen in a match).
++struct DOp {
++    uint8_t mode, arr, fmt, n;      // 1 direct, 2 index8, 3 index16; array 0..11; component format; components
++    uint8_t col;                    // 0: floats, 1 + c: colour c
++    uint16_t dst;                   // byte offset in GVtx
++    uint16_t dsize;                 // direct size in the stream
++    uint32_t sub;                   // indexed: offset in the element (separate normal/binormal/tangent)
++    float sc;
++};
++struct Plan {
++    std::vector<DOp> ops;
++    std::vector<uint8_t> mtx;       // stream order: GVtx::mtx slots that have an index byte
++    GVtx tmpl;                      // defaults: matrix indices, white colours, zeros
++    uint8_t flags;
++    int vsize;
++};
++struct PlanKey {
++    uint32_t r[7];
++    bool operator==(const PlanKey& o) const { return std::memcmp(r, o.r, sizeof r) == 0; }
++};
++struct PlanKeyHash {
++    size_t operator()(const PlanKey& k) const {
++        uint64_t h = 0;
++        for (uint32_t v : k.r) h = (h ^ v) * 0x9E3779B97F4A7C15ull, h ^= h >> 31;
++        return (size_t)h;
++    }
++};
++
++Plan build_plan(const VtxFmt& f) {
++    Plan pl{};
++    pl.vsize = vertex_size(f);
+     uint32_t pos = f.lo >> 9 & 3, nrm = f.lo >> 11 & 3, col[2] = {f.lo >> 13 & 3, f.lo >> 15 & 3};
+-    uint8_t flags = (col[0] ? VTX_COL0 : 0) | (col[1] ? VTX_COL1 : 0) | (nrm ? VTX_NRM : 0) |
+-                    (nrm && f.nbt ? VTX_NBT : 0);
+-    int nsz = fmt_size(f.nrm_fmt);
++    pl.flags = (col[0] ? VTX_COL0 : 0) | (col[1] ? VTX_COL1 : 0) | (nrm ? VTX_NRM : 0) | (nrm && f.nbt ? VTX_NBT : 0);
++    for (int i = 0; i < 9; ++i) {
++        pl.tmpl.mtx[i] = f.mtx_default[i];
++        if (f.lo >> i & 1) pl.mtx.push_back((uint8_t)i);
++    }
++    std::memset(pl.tmpl.col, 255, sizeof pl.tmpl.col);     // a missing colour reads as white
++    auto add = [&](uint32_t mode, int arr, int fmt, int n, size_t dst, int esize, float sc, uint32_t sub = 0, int col_ = 0) {
++        DOp o{};
++        o.mode = (uint8_t)mode; o.arr = (uint8_t)arr; o.fmt = (uint8_t)fmt; o.n = (uint8_t)n; o.col = (uint8_t)col_;
++        o.dst = (uint16_t)dst; o.dsize = (uint16_t)(n * esize); o.sub = sub; o.sc = sc;
++        pl.ops.push_back(o);
++    };
++    if (pos) add(pos, 0, (int)f.pos_fmt, f.pos_n, offsetof(GVtx, pos), fmt_size(f.pos_fmt), f.pos_sc);
++    if (nrm) {
++        int nsz = fmt_size(f.nrm_fmt);
++        if (f.nbt && f.nidx3 && nrm != 1) {
++            size_t d[3] = {offsetof(GVtx, nrm), offsetof(GVtx, bin), offsetof(GVtx, tan)};
++            for (int j = 0; j < 3; ++j) add(nrm, 1, (int)f.nrm_fmt, 3, d[j], nsz, f.nrm_sc, (uint32_t)(j * 3 * nsz));
++        } else {
++            int n = f.nbt ? 3 : 1;      // nrm, bin, tan are consecutive floats in GVtx
++            add(nrm, 1, (int)f.nrm_fmt, 3 * n, offsetof(GVtx, nrm), nsz, f.nrm_sc);
++        }
++    }
++    for (int c = 0; c < 2; ++c)
++        if (col[c]) add(col[c], 2 + c, (int)f.col_fmt[c], 1, offsetof(GVtx, col) + 4 * c, col_size(f.col_fmt[c]), 1.0f, 0, 1 + c);
++    for (int t = 0; t < 8; ++t) {
++        uint32_t m = f.hi >> (2 * t) & 3;
++        if (m) add(m, 4 + t, (int)f.tc_fmt[t], f.tc_n[t], offsetof(GVtx, tc) + 8 * t, fmt_size(f.tc_fmt[t]), f.tc_sc[t]);
++    }
++    return pl;
++}
++
++const Plan& get_plan(int v) {
++    static std::unordered_map<PlanKey, Plan, PlanKeyHash> cache;
++    PlanKey k{{cp[0x50], cp[0x60], cp[0x70 + v], cp[0x80 + v], cp[0x90 + v], cp[0x30], cp[0x40]}};
++    auto it = cache.find(k);
++    if (it == cache.end()) it = cache.emplace(k, build_plan(vtx_fmt(v))).first;
++    return it->second;
++}
++
++inline void ld_comps(const uint8_t* q, float* d, int n, uint32_t fmt, float sc) {
++    switch (fmt) {
++    case 0: for (int i = 0; i < n; ++i) d[i] = q[i] * sc; break;
++    case 1: for (int i = 0; i < n; ++i) d[i] = (int8_t)q[i] * sc; break;
++    case 2: for (int i = 0; i < n; ++i) d[i] = be16(q + 2 * i) * sc; break;
++    case 3: for (int i = 0; i < n; ++i) d[i] = (int16_t)be16(q + 2 * i) * sc; break;
++    default:
++        for (int i = 0; i < n; ++i) { uint32_t u = be32(q + 4 * i); std::memcpy(&d[i], &u, 4); }
++    }
++}
++
++uint8_t decode_vertices(const Plan& pl, const uint8_t* p, uint32_t count, GVtx* out) {
++    const uint8_t* base[12];
++    uint32_t stride[12];
++    for (int a = 0; a < 12; ++a) { base[a] = host(virt(cp[0xA0 + a])); stride[a] = cp[0xB0 + a]; }
++    const DOp* ops = pl.ops.data();
++    const size_t nops = pl.ops.size();
+     for (uint32_t k = 0; k < count; ++k) {
+         GVtx& v = out[k];
+-        std::memset(&v, 0, sizeof v);
+-        for (int i = 0; i < 9; ++i) v.mtx[i] = (f.lo >> i & 1) ? *p++ : f.mtx_default[i];
+-        if (pos) {
+-            const uint8_t* q = fetch(pos, 0, f.pos_n * fmt_size(f.pos_fmt), p);
+-            for (int i = 0; i < f.pos_n; ++i) v.pos[i] = comp(q + i * fmt_size(f.pos_fmt), f.pos_fmt, f.pos_sc);
+-        }
+-        if (nrm) {
+-            float* dst[3] = {v.nrm, v.bin, v.tan};
+-            if (f.nbt && f.nidx3 && nrm != 1) {
+-                for (int j = 0; j < 3; ++j) {
+-                    const uint8_t* q = fetch(nrm, 1, 0, p, (uint32_t)(j * 3 * nsz));
+-                    for (int i = 0; i < 3; ++i) dst[j][i] = comp(q + i * nsz, f.nrm_fmt, f.nrm_sc);
+-                }
+-            } else {
+-                int n = f.nbt ? 3 : 1;
+-                const uint8_t* q = fetch(nrm, 1, 3 * n * nsz, p);
+-                for (int j = 0; j < n; ++j)
+-                    for (int i = 0; i < 3; ++i) dst[j][i] = comp(q + (j * 3 + i) * nsz, f.nrm_fmt, f.nrm_sc);
++        std::memcpy(&v, &pl.tmpl, sizeof v);
++        for (uint8_t m : pl.mtx) v.mtx[m] = *p++;
++        uint8_t* vb = reinterpret_cast<uint8_t*>(&v);
++        for (size_t i = 0; i < nops; ++i) {
++            const DOp& o = ops[i];
++            const uint8_t* q;
++            if (o.mode == 1) { q = p; p += o.dsize; }
++            else {
++                uint32_t idx;
++                if (o.mode == 2) idx = *p++;
++                else { idx = be16(p); p += 2; }
++                q = base[o.arr] + idx * stride[o.arr] + o.sub;
+             }
+-        }
+-        for (int c = 0; c < 2; ++c) {
+-            if (col[c]) read_col(fetch(col[c], 2 + c, col_size(f.col_fmt[c]), p), f.col_fmt[c], v.col[c]);
+-            else std::memset(v.col[c], 255, 4);    // a missing colour reads as white
+-        }
+-        for (int t = 0; t < 8; ++t) {
+-            uint32_t m = f.hi >> (2 * t) & 3;
+-            if (!m) continue;
+-            int cs = fmt_size(f.tc_fmt[t]);
+-            const uint8_t* q = fetch(m, 4 + t, f.tc_n[t] * cs, p);
+-            for (int i = 0; i < f.tc_n[t]; ++i) v.tc[t][i] = comp(q + i * cs, f.tc_fmt[t], f.tc_sc[t]);
++            if (o.col) read_col(q, o.fmt, vb + o.dst);
++            else ld_comps(q, reinterpret_cast<float*>(vb + o.dst), o.n, o.fmt, o.sc);
+         }
+     }
+-    return flags;
++    return pl.flags;
+ }
+ 
+ // ---- BP ----------------------------------------------------------------------------------------
+@@ -556,8 +642,8 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+     if (op >= 0x80 && op < 0xC0) {
+         if (n < 3) return 0;
+         uint32_t count = (uint32_t)p[1] << 8 | p[2];
+-        VtxFmt f = vtx_fmt(op & 7);
+-        size_t len = 3 + (size_t)count * vertex_size(f);
++        const Plan& pl = get_plan(op & 7);
++        size_t len = 3 + (size_t)count * pl.vsize;
+         if (n < len) return 0;
+         ++st.draws;
+         st.verts += count;
+@@ -586,10 +672,10 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+             uint8_t fl;
+             if (g_vperf_on) {
+                 auto t0 = std::chrono::steady_clock::now();
+-                fl = decode_vertices(f, p + 3, count, out);
++                fl = decode_vertices(pl, p + 3, count, out);
+                 g_vperf.vtx += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+             } else {
+-                fl = decode_vertices(f, p + 3, count, out);
++                fl = decode_vertices(pl, p + 3, count, out);
+             }
+             if (extend && rec[draw_hdr + 2] != fl) {      // other attributes: a draw of its own
+                 const uint8_t hdr[7] = {VC_DRAW, (uint8_t)(op & 0xF8), 0, 0, 0, 0, 0};
+@@ -794,7 +880,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
      held.push_back(h);
      if (cp_overflow()) {
          static bool told = false;
@@ -244,7 +487,7 @@ index f3b4379..5a56904 100644
      }
      if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
  }
-@@ -874,3 +876,4 @@ void gx_report() {
+@@ -874,3 +960,4 @@ void gx_report() {
             (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
             (unsigned long long)st.readbacks);
  }
@@ -573,7 +816,7 @@ index daf73d5..3bd48a5 100644
  // A block the AI DMA starts playing: frames of big-endian 16-bit stereo,
  // right then left, as the Wii's AI reads them.
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..72535fc 100644
+index 8fa3ddb..5380e48 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
 @@ -1046,6 +1046,8 @@ struct Binding { SDL_Scancode key; uint32_t mouse; uint32_t bits; bool shake; bo
@@ -642,20 +885,32 @@ index 8fa3ddb..72535fc 100644
  }
  ClassicState video_classic(int chan) {
      std::lock_guard<std::mutex> lk(pad_mx);
-@@ -1711,6 +1741,8 @@ void video_run(const char* title) {
+@@ -1711,6 +1741,10 @@ void video_run(const char* title) {
      int w0 = opt.window_w ? opt.window_w : (opt.widescreen ? 1280 : 960), h0 = opt.window_h ? opt.window_h : 720;
      SDL_WindowFlags wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
      if (opt.fullscreen) wflags |= SDL_WINDOW_FULLSCREEN;
++    // scripted test runs: a window that never takes the keyboard focus
++    if (getenv("WIIKIT_NOFOCUS")) wflags |= SDL_WINDOW_NOT_FOCUSABLE;
 +    // WIIKIT_HIDDEN=1: a window never shown (unattended runs: frames still render, --dump still writes them)
 +    if (std::getenv("WIIKIT_HIDDEN")) wflags |= SDL_WINDOW_HIDDEN;
      win = SDL_CreateWindow(title, w0, h0, wflags);
      if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
      SDL_GLContext ctx = SDL_GL_CreateContext(win);
 diff --git a/runtime/video.h b/runtime/video.h
-index 3853216..6fa11ae 100644
+index 3853216..9484f31 100644
 --- a/runtime/video.h
 +++ b/runtime/video.h
-@@ -89,8 +89,18 @@ void video_configure(const VideoOptions& o);
+@@ -78,6 +78,9 @@ struct VideoOptions {
+     // the background as the game starts, before it first draws with them.
+     std::string shader_list;                 // the list this machine's runs add to; empty = none
+     std::vector<std::string> shader_lists;   // lists only read (--shader-list): a port's own
++    std::string renderer;                    // the backend (a port's renderer: gl, vulkan); empty = the port's default
++    int msaa = 1;                            // samples per EFB pixel
++    int aniso = 1;                           // maximum anisotropy of mip-mapped linear sampling
+     int input = -1;                          // channel 1's sources, INPUT_MODE_* (windows.h has INPUT_*); -1: the key file's
+ };
+ enum { INPUT_MODE_AUTO, INPUT_MODE_PAD, INPUT_MODE_KEYBOARD };
+@@ -89,8 +92,18 @@ void video_configure(const VideoOptions& o);
  // sign of KPAD's acc.z then, while a game's expectation is found out)
  // The Nunchuk (for a game that plays with one: wpad_set_nunchuk): C and Z in
  // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).
@@ -676,7 +931,7 @@ index 3853216..6fa11ae 100644
  // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
  // DualSense, Switch Pro...) are Classic Controllers, on channels in the
 diff --git a/runtime/wiiboot.cpp b/runtime/wiiboot.cpp
-index 245344a..efb3c82 100644
+index 245344a..97b70f0 100644
 --- a/runtime/wiiboot.cpp
 +++ b/runtime/wiiboot.cpp
 @@ -48,7 +48,7 @@ int main(int argc, char** argv) {
@@ -688,7 +943,17 @@ index 245344a..efb3c82 100644
                               "                            [--input auto|pad|keyboard]\n");
          return 2;
      }
-@@ -83,6 +83,10 @@ int main(int argc, char** argv) {
+@@ -66,6 +66,9 @@ int main(int argc, char** argv) {
+         else if (!std::strcmp(argv[i], "--no-video")) vo.enabled = false;
+         else if (!std::strcmp(argv[i], "--no-audio")) audio = false;
+         else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) vo.scale = std::atoi(argv[++i]);
++        else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) vo.renderer = argv[++i];
++        else if (!std::strcmp(argv[i], "--msaa") && i + 1 < argc) vo.msaa = std::max(1, std::atoi(argv[++i]));
++        else if (!std::strcmp(argv[i], "--aniso") && i + 1 < argc) vo.aniso = std::max(1, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--frames-ahead") && i + 1 < argc) vo.frames_ahead = std::max(1, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--dump") && i + 1 < argc) vo.dump_dir = argv[++i];
+         else if (!std::strcmp(argv[i], "--dump-every") && i + 1 < argc) vo.dump_every = std::max(1, std::atoi(argv[++i]));
+@@ -83,6 +86,10 @@ int main(int argc, char** argv) {
              ++i;
          } else if (!std::strcmp(argv[i], "--fullscreen")) vo.fullscreen = true;
          else if (!std::strcmp(argv[i], "--keys") && i + 1 < argc) vo.keys = argv[++i];

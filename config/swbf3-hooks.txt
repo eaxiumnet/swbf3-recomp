@@ -46,3 +46,14 @@ MIXInit                      # A1: its table is sized for the voice count
 8011AA10   # bf_client_prop::vf10 (its tick): every soldier body, players' and bots' (RL census)
 803F2110   # hwWaitGpuPosition: the frame-end wait (fast mode: its spin skips guest time to the next event)
 803EFDB8   # hwGetTimeSeconds: polled by that spin
+804AEEC4   # __AXSyncPBs: voice-list cycle guard (a corrupted list hung boots in the AI interrupt; src/swbf3_layer.cpp)
+8007C514   # s_ai_motor_trace (motor, target point, ...): RL bot control, move target
+8024B868   # shootactionclass::vf16: RL bot targets, aim and fire
+803A3134   # memAlloc's allocator: log a failed allocation (src/swbf3_layer.cpp)
+804B188C   # MEMAllocFromExpHeapEx: the same
+80485634   # OSSetPeriodicAlarm: the Remote speaker alarm is never armed; SWBF3_ALARMLOG
+80463AC8   # the Remote speaker alarm handler: a no-op (src/swbf3_layer.cpp)
+8014FC04   # melee_component_bf::vf43: W8, the hero moves relative to facing (src/swbf3_layer.cpp)
+8030676C   # GetButtonNumFromRuleName: the hero prompt's glyph (src/swbf3_layer.cpp)
+804A3CBC   # DVDReadPrio: P2 native disc read (src/swbf3_layer.cpp)
+803F0A70   # hwStreamReadAsync: P2 native stream read

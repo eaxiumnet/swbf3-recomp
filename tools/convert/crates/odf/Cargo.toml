@@ -1,0 +1,10 @@
+[package]
+name = "odf"
+description = "Dump SWBF / SWBF II ODF classes (entc/wpnc/ordc/expc) to JSON and map them to SWBF3 gunInfo fields"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zero = { path = "../zero" }
+serde_json = "1"

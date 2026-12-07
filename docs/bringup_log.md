@@ -45,9 +45,9 @@ looks up), `SWBF3_RESLOG=1` (fileRead and resource relocation),
   `sys\main.dol` sha256 is `3fe05360...`, the same as our input.
 * No boot ROM fonts and no `dsp_coef.bin` (none on this machine; wiiboot logs
   it and goes on: no OSLoadFont text, linear audio resampling).
-* MEM2: the console's 64 MiB (wiikit's default). The patch makes it a build
-  macro (`WIIKIT_MEM2_SIZE`) so 256 MiB is one define away if the game ever
-  runs out; it has not.
+* MEM2: 256 MiB since B13 (the console has 64 MiB). The patch makes it a build
+  macro (`WIIKIT_MEM2_SIZE`), set from CMake's `SWBF3_MEM2_SIZE`: level loads
+  ran the game heap dry at 64 MiB.
 
 ## Blockers met and fixed, in order
 
@@ -239,6 +239,110 @@ of each held burst, so the CPU writing over the ring does not lose it).
 freeze in 9 menu walks (6 to the Instant Action dialog, 3 full matches). Open question: why
 the engine gets a lap ahead here at all (on the console its GP would have
 drained earlier; a hint that the breakpoint/token timing still differs).
+
+## B13: level loads crash: the game heap runs dry (MEM2 now 256 MiB)
+
+Repro (deterministic enough to count): a fresh NAND with profile "A", then
+Play -> Story -> Prologue by script (pointer at -0.41,-0.56 on the Story
+screen). With the console's 64 MiB MEM2, 9 of the 13 runs that reached the
+load crashed on the hyperspace screen: a guest write at 0x410 in
+`CAnimTree::sub_8022C6EC`, or at 0 in `hkPoolMemory::vf01` (Havok). Both
+are NULL allocations used unchecked: the layer now logs every failed
+`memAlloc` (its allocator, 803A3134) and `MEMAllocFromExpHeapEx`, and the
+first crash logged `memAlloc: 17472 bytes from heap 0 failed
+(CAnimTree.cpp:4030)`, i.e. a NULL bump buffer + 9 nodes of 0x70 + 0x20.
+
+`SWBF3_MEMWATCH=1` (2 s log of the engine's heap records at 8082CC98 and
+the MEM1 expanded heap at *(80971318+0x78)): the root heap `all_root`
+starts with 16.4 MB free and falls to 0.8 MB during the Prologue load; the
+MEM1 heap drops to a few hundred bytes (its misses fall back to root, by
+design, 803F0E68). Whether a run crashes depends on load order (timing).
+The root heap is what is left of the MEM2 arena when the engine starts
+(803F0E14: `OSGetMEM2ArenaHi - Lo`, its 128 MB request ignored), so more
+MEM2 is more root heap with no game change. The only 0x94000000 reference
+in the DOL is the OS BAT setup (`ConfigMEM2_112MB`), unused here.
+
+Fix: `SWBF3_MEM2_SIZE` (CMake, default 0x10000000) sets wiikit's
+`WIIKIT_MEM2_SIZE`. With 128 MiB: 10 of 12 Prologue loads reached the
+level, no crash (root ends with 66 MB free); one run stalled on the
+loading screen (below), one missed a menu. With 256 MiB: see the commit.
+Smoke (Instant Action) passes.
+
+Why the console fits in 64 MiB (a short look; 256 MiB stays regardless):
+- wiikit takes no guest memory of its own, and our MEM2 arena ends 2 MiB
+  higher than a console's (0x935E0000, IOS has 0x933E0000).
+- Before the root heap the engine takes only its two XFBs (803F25A4).
+- Our FST is 2.1 MB (74,730 entries: `tools/make_fst.py` lists the ~62,000
+  loose files of the DATA folder) where the disc's is 106 KB (3,632). It sits
+  at the top of MEM1, so the MEM1 arena was 2 MB short. The MEM1 heap then
+  misses (545 allocations, 4.2 MB, in one Prologue load, `hw.c:761`) and
+  each miss falls back to root (`SWBF3_MEMSITES=1`: bytes asked per source
+  line, top 25 every 30 s).
+- wiikit now puts a Wii FST over 256 KB at the top of the MEM2 arena, so
+  MEM1 has a console's arena (0x80AF0300..0x817FE000). That moves the 2 MB,
+  it does not free it: with 64 MiB it still crashed. 64 MiB + 2 MiB (the
+  FST's size): 1 crash in 4 instead of about 7 in 10. So the FST is most of
+  the difference; the rest (good runs end with ~2.6 MB of root free) is not
+  found. The biggest spenders are textures (`texHW.c:460`, 9.6 MB), objects
+  (`obHW.c:3485`, 8.2 MB), the 8 MB `tmem.c:72` pool, animations
+  (`CAnimMgr.cpp:1646`, 6.4 MB) and 9,630 small sound allocations
+  (`sound.cpp:2496`).
+
+The Remote speaker alarm (SWBF3-PC 0.4.4's lead) is not this crash. The
+game arms it (`OSSetPeriodicAlarm` at 80462494, alarm 80A3CBE0, 405000
+ticks = 150 Hz, handler 80463AC8: per channel `AXRmtGetSamples`, encode,
+`WPADSendStreamData`). Blanking the handler left the crash rate at 64 MiB
+unchanged (2 of 4). It is now never armed (override 80485634; the handler
+no-op stays as a second line), so a stray write over the alarm cannot become
+an indirect call. `SWBF3_ALARMLOG=1` lists periodic alarms.
+`SWBF3_WATCH=LO:HI` logs each new instruction that writes guest LO..HI
+(guest backtrace, host RIP; Windows: the host page is made read-only).
+
+Open: a stall on the hyperspace screen (1 in 12 at 128 MiB, game still
+presenting, no disc reads after "Loading detail geom"); not caught with
+logs yet (4 runs with `SWBF3_DVDLOG`/`SWBF3_GPWATCH` all loaded).
+`WIIKIT_NOFOCUS=1` opens the window without taking focus (scripted runs).
+
+## P2 (engine plan): native disc reads
+
+The engine reads the disc through its own thin layer (803EFE5C..803F0CD8):
+`hwFileOpen/Seek/Read/Close` over a table of 64 `DVDFileInfo`s (0x48 bytes,
+8096F7F0: start +0x30, length +0x34, position +0x3C, flags +0x46),
+`hwStreamOpen/ReadAsync/IsReady/Close` over 32 more (809709F0; base +0x40,
+ready +0x44), and Havok's reader (`DVDFastOpen`/`DVDReadPrio`). Every read went
+DVD SDK -> IPC -> wiikit's emulated DI and completed after the reply latency.
+
+Now (overrides, `config/overrides.txt`; `--override ADDR=off` gives the old path):
+- `DVDReadPrio` (804A3CBC) reads the file's bytes from the host at once:
+  `disc_read((startAddr + (offset >> 2)) << 2)`, as the SDK addresses it. This serves
+  `hwFileRead` and Havok.
+- `hwStreamReadAsync` (803F0A70) reads at once on the calling thread, does the
+  original's bookkeeping (position += size rounded to 32), then sets ready = 1 last.
+  The original sets ready = 0 *after* issuing the read, so a completion that lands
+  before that store is lost: B8's race. A worker thread could lose it the same way,
+  so the read is synchronous.
+- Opens, seeks and closes stay the game's code (the FST lookup is guest CPU work,
+  and the FST is already out of MEM1, B13). `disc_read` takes a mutex (the
+  emulated DI shares its file-handle cache).
+
+A/B, the same binary, 4 runs of each of 3 loads per mode (24 loads), fresh NAND
+each run. Load = the level's `loading_planet` lookup to the match start
+(Prologue: to its last detail-geom line, as it then waits for A):
+
+| load | IPC (old) | native |
+|---|---|---|
+| Prologue | 6.5 s (5.4-7.9) | 3.6 s (3.2-4.3) |
+| Instant Action, default map | 9.1 s (7.5-10.6) | 6.1 s (4.8-7.9) |
+| Instant Action, Hoth | 10.4 s (7.4-16.0) | 6.4 s (5.5-8.1) |
+
+24 of 24 loads reached the level in both modes: no crash, stall, GPU-hang
+recovery or failed allocation. The rare loading-screen stall (1 in 12 before)
+did not show in either mode, so whether P2 removes it is not shown. A 7-minute
+native match: no crash (sound streams open and close throughout).
+
+Not done: NAND. Saves (`CGameSaveFileStream`: sync `NANDRead/Write/Seek`), the
+SDK's own SC/play-record code and an async engine reader (803E16AC) all use it,
+with async callback chains; a native NAND layer is its own step.
 
 ## Dev preview (playable build)
 
