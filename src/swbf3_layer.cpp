@@ -34,7 +34,7 @@ bool video_wants_motion();     // src/render/video.cpp: the R3 hooks feed only a
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
     o_alloc, o_expalloc, o_periodic, o_explosion, o_effect_slot, o_effect_spawn, o_flak_tick, o_dist2, o_attack, o_approach, o_lead, o_fire,
-    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read, o_dispatch, o_sound_page, o_textbox;
+    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read, o_dispatch, o_sound_page, o_textbox, o_debug_text;
 uint32_t g_missile_st = 0; bool g_missile_set = false; float g_missile_val = 0;   // ai_pilot_missiles
 std::map<uint32_t, double> g_missile_last;   // pilot state -> time of its last secondary
 double now_s() { static auto t0 = std::chrono::steady_clock::now(); return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
@@ -880,6 +880,13 @@ void install() {
     // data is short (the shipped frontend, some maps): artists' debug text.
     // Emptied (SWBF3_ART_WARNINGS=1 keeps them).
     if (!std::getenv("SWBF3_ART_WARNINGS")) { st8(0x80702D18, 0); st8(0x80702D30, 0); }
+    // The [ART] band (docs/qa_menus.md #7): the debug text overlay (803AE054,
+    // from engineTick through 80380A28) still draws each line's 20 % black box
+    // with the text emptied. It is not drawn (SWBF3_ART_WARNINGS=1 draws it).
+    o_debug_text = rt_override(0x803AE054, "debug text overlay (the [ART] lines' box is not drawn)", [](PPCContext& c) {
+        static const bool keep = std::getenv("SWBF3_ART_WARNINGS");
+        if (keep) o_debug_text(c);
+    });
     // KPADRead's body strides its samples by 0x84 (mulli r5, r30, 0x84 at
     // 804D1958): the Aug 2007 KPAD's KPADStatus.
     wpad_set_kpad_status_size(0x84);

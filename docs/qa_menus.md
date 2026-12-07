@@ -40,7 +40,7 @@ window and presentation follow `--aspect 16:9|4:3`, and the size comes from
 | 4 | Main menu help line | Clipped: "START OR RESUME A SINGLE PLAYER STO…", "CUSTOMIZE YOUR GAMEPLAY PREFERENCE…" | `options` run (main menu frames) | open: original strings; probably also clipped on the console (font metrics) |
 | 5 | Options > Sound | Shows "OUTPUT: MONO" while the output is stereo (measured L-R/L = 0.39; SYSCONF `IPL.SND=1`) | `options` run (Sound page) | **fixed**: the page callback 800D86E8 never sets its OUTPUT toggle (`comm_MC_tggl21`; on save it is looked up and dropped), so it showed entry 0. Override 800D86E8 sets entry 1, STEREO, after the page fills (`run_l1/qa/sound/frame_001740`) |
 | 6 | Transition into a match | One fully grey frame | `ia_gl_169/frame_001320` | minor |
-| 7 | In match, top right | Translucent grey band (x 765-1218, y 55-92 at 1280x720) left by the [ART] overlay; see below | `qa/art_compare.png`, `qa/art_bench_ref.png` | open: the draw is found (below), its guest caller is not |
+| 7 | In match, top right | Translucent grey band (x 765-1218, y 55-92 at 1280x720) left by the [ART] overlay; see below | `qa/art_compare.png`, `qa/art_bench_ref.png` | **fixed**: the debug text overlay (803AE054) still drew each [ART] line's 20 % black box with the text emptied; override 803AE054 skips the overlay (below) |
 | 8 | Story campaign screen | Description bar is empty | `story` run | probably original; unconfirmed |
 | 9 | Multiplayer | One "SPLIT SCREEN" item in a mostly empty box | `play` run | expected (no online) |
 | 10 | Hint prompts | `[holocronSwitcherOn]` drew nothing | `hint_hoth` | **fixed** (1c4a972): the prompt now shows the 1 button, e.g. "Play as Pilot Luke? (1) to accept" |
@@ -111,7 +111,7 @@ with "copy"/"tex" and found/MISSING), and `SWBF3_DVDLOG=1`. Runs in
   the white quad while no minimap is drawn. This is a feature of a few days,
   not a QA fix.
 
-## [ART] band (#7): where the band is drawn
+## [ART] band (#7): found and fixed
 
 `WIIKIT_EFBDUMP_EVERY=4` on an in-match frame shows the band appearing between
 the radar markers and the frame's last full-screen quad. It is one draw: an
@@ -119,18 +119,20 @@ untextured triangle strip of 4 at ndc (0.197, 0.904), colour `00000033` (black,
 20 % alpha), no texture, blend SRCALPHA/INVSRCALPHA (`cm F4AD`). This is the
 background box of the [ART] debug text. The strings are blanked, so the text is
 gone but the box stays. None of `gfxDrawQuadGradient`, `gfxDrawCapQuad`,
-`gfxDrawQuadUV` or `gfxDrawQuadUV2` draws it (logged by caller). No direct
-`lis/addi` of 80702D18/80702D30 was found either, so the strings are reached
-through a base register. Next: find the debug text overlay's box drawer, for
-example by breaking on the GX begin of a 4-vertex untextured strip with that
-colour, then make it skip when the text is empty.
+`gfxDrawQuadUV` or `gfxDrawQuadUV2` draws it (logged by caller), and the [ART]
+text does not go through `fontDraw` either. It is the engine's debug text
+overlay, 803AE054. Its only caller is 80380A28, from `engineTick`, and it
+draws its queued lines with `fontPrint` directly, each on a black box. The
+override skips the overlay unless `SWBF3_ART_WARNINGS=1`. A/B on the Play
+menu (frame 1500, `run_l1\qa\fe_on` / `fe_off`): the same picture, two
+draws fewer (1110 against 1112), and the `00000033` box is gone. A full
+match draws its menus, HUD, hints and spawn map as before (`run_l1\qa\art_on`).
 
 ## Fix list
 
 1. **#1 and #2, spawn map and radar:** the minimap is never loaded, so this is
    a feature to build (a native minimap), not a renderer fix. See below.
-2. **#7, [ART] band:** find the guest code that draws the 20 % black quad (below),
-   then skip it with the [ART] strings.
+2. **#7, [ART] band:** fixed (override 803AE054).
 3. **#5, MONO label:** fixed (override 800D86E8). The toggle is display only on
    the Wii: the output is the system setting (SYSCONF `IPL.SND`, stereo).
 4. **#3, scoreboard overlap:** fixed (override 80287608).
