@@ -194,10 +194,18 @@ index d0baebf..3ee42ef 100644
          std::fprintf(out, "  %08X  %s\n", lr, rt_name(lr).c_str());
          sp = next;
 diff --git a/runtime/disc.cpp b/runtime/disc.cpp
-index 356b1e4..5ae4cf2 100644
+index 356b1e4..c3d7245 100644
 --- a/runtime/disc.cpp
 +++ b/runtime/disc.cpp
-@@ -65,7 +65,13 @@ void walk(const std::string& root) {
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <cstring>
+ #include <map>
++#include <mutex>
+ #include <vector>
+ #ifndef _WIN32
+ #define _fseeki64 fseeko
+@@ -65,7 +66,13 @@ void walk(const std::string& root) {
          while (i >= stack.back().first) stack.pop_back();
          std::string name = names + (be32(e) & 0xFFFFFF);
          if (e[0]) stack.push_back({be32(e + 8), stack.back().second + name + "/"});
@@ -212,7 +220,16 @@ index 356b1e4..5ae4cf2 100644
      }
  }
  
-@@ -97,6 +103,12 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
+@@ -89,6 +96,8 @@ bool disc_open(const char* dir) {
+ }
+ 
+ size_t disc_read(uint64_t off, void* dst, size_t n) {
++    static std::mutex mu;                            // the emulated DI and a game layer's native reads share the handle cache
++    std::lock_guard<std::mutex> lk(mu);
+     uint8_t* out = static_cast<uint8_t*>(dst);
+     std::memset(out, 0, n);
+     auto it = std::upper_bound(g_regions.begin(), g_regions.end(), off,
+@@ -97,6 +106,12 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
      for (; it != g_regions.end() && it->off < off + n; ++it) {
          uint64_t a = std::max(off, it->off), b = std::min(off + n, it->off + it->size);
          if (a >= b) continue;
@@ -225,7 +242,7 @@ index 356b1e4..5ae4cf2 100644
          FILE*& f = g_files[it->path];
          // WIIKIT_DISCLOG=1: each file when first read; =all: every read
          static const char* log = std::getenv("WIIKIT_DISCLOG");
-@@ -106,7 +118,7 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
+@@ -106,7 +121,7 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
              if (log && std::strcmp(log, "all")) rt_log("disc: %s", it->path.c_str());
              f = std::fopen(it->path.c_str(), "rb");
          }
