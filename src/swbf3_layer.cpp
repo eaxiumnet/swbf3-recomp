@@ -16,6 +16,7 @@
 #include <chrono>
 #include <atomic>
 #include <cmath>
+#include <unordered_map>
 #include <functional>
 #include <map>
 #ifdef _WIN32
@@ -28,11 +29,12 @@
 
 #include <set>
 #include <cstdio>
+bool video_wants_motion();     // src/render/video.cpp: the R3 hooks feed only a temporal upscaler
 
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
     o_alloc, o_expalloc, o_periodic, o_explosion, o_effect_slot, o_effect_spawn, o_flak_tick, o_dist2, o_attack, o_approach, o_lead, o_fire,
-    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read;
+    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read, o_dispatch;
 uint32_t g_missile_st = 0; bool g_missile_set = false; float g_missile_val = 0;   // ai_pilot_missiles
 std::map<uint32_t, double> g_missile_last;   // pilot state -> time of its last secondary
 double now_s() { static auto t0 = std::chrono::steady_clock::now(); return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
@@ -342,6 +344,121 @@ void pad_main() {
     }
 }
 
+// R3 (docs/renderer_plan.md): the camera of each scene pass, into the FIFO.
+// 803E2678 copies the camera's rotation (3x4 at 80942EB8, camera to world, no
+// translation: the game draws relative to the camera) to 80941560 once per
+// pass, before the pass's draws. The view's translation (eye space, so it turns
+// with the camera) is kept after it, at 80942EE8. The
+// renderer needs it for camera motion vectors; read anywhere else, it would
+// be a frame off whenever the GP runs behind the CPU (a FIFO breakpoint holds
+// the next frame's commands). So it travels with the commands: an XF load to
+// XF_HOST_VIEW, an address with no GX register, which the renderer records.
+PPCFunc o_view;
+void view_to_fifo() {
+    ppc_mmio_write(0xCC008000, 0x10, 1);
+    ppc_mmio_write(0xCC008000, 14u << 16 | XF_HOST_VIEW, 4);
+    for (uint32_t i = 0; i < 12; ++i) ppc_mmio_write(0xCC008000, ld32(0x80941560 + 4 * i), 4);
+    for (uint32_t i = 0; i < 3; ++i) ppc_mmio_write(0xCC008000, ld32(0x80942EE8 + 4 * i), 4);
+    static const bool log = std::getenv("SWBF3_VIEWLOG") != nullptr;
+    static int n = 0;
+    if (log && ++n % 120 == 0) {
+        std::string s;
+        char b[24];
+        for (uint32_t a = 0x80942E60; a < 0x80942F60; a += 4) { float f; uint32_t u = ld32(a); std::memcpy(&f, &u, 4); std::snprintf(b, sizeof b, " %.2f", f); s += b; }
+        rt_log("viewlog %d:%s", n, s.c_str());
+    }
+}
+
+// R3 step 4: the previous frame's palette matrices, for per-object motion vectors. 803E2D30 loads
+// an item's matrices (palette entries of 0x54 bytes at ctx = *0x80941320; the second half at
+// +0x73800 that ctx+0x8F84C would pick is never used in play) with GXLoadPosMtxIndx (804A0D0C); the
+// item comes from 803E29F8, called inside it before each item's loads. The palette is allocated anew
+// each frame, so an index means nothing a frame later: a matrix is known by its item's identity (+0,
+// +4, +8 together: no two loads of a frame share it in a match; each alone does) and its place in the
+// item (base +0xE, or the skinned block +0x10). A frame is counted by GXCopyDisp. Before each load,
+// the previous frame's value of the same matrix goes into gx.cpp's mailbox (video.h XF_HOST_PREV), in
+// order with the commands, with a checksum of the current value: gx.cpp checks it against what the
+// load reads. A key two loads of one frame share is not trusted that frame or the next; a matrix that
+// moved over 300 units in eye space (a respawn) has no previous value.
+PPCFunc o_palset, o_palitem, o_ldpos, o_copydisp;
+uint32_t pal_copies = 0;
+int pal_depth = 0;
+uint32_t pal_item = 0;
+struct PalEntry { uint32_t cur[12], prev[12]; uint32_t fcur = 0, fprev = 0, ncur = 0; bool clash = false, clash_prev = false; };
+std::unordered_map<uint64_t, PalEntry> pal;
+uint32_t pal_frame = 1, pal_frame_copies = ~0u;
+struct PalStats { uint64_t loads, sent, clash, fresh, jump; } pal_st;
+const bool pal_off = std::getenv("SWBF3_NO_PALPREV") != nullptr;
+
+// SWBF3_PALLOG: how unique each candidate key is (loads whose key another load of the frame had with
+// another index), every 300 frames
+struct PalKeyStat { std::unordered_map<uint64_t, uint32_t> seen; uint64_t clash = 0; };
+PalKeyStat pal_ks[4];
+const bool pal_log = std::getenv("SWBF3_PALLOG") != nullptr;
+
+uint64_t pal_mix(uint64_t h, uint32_t v) { return (h ^ v) * 1099511628211ull; }
+
+void pal_load(uint32_t n) {
+    uint32_t ctx = ld32(0x80941320);
+    if (!ctx || !pal_item) return;
+    if (pal_copies != pal_frame_copies) {                    // a frame since the last load (GXCopyDisp)
+        pal_frame_copies = pal_copies;
+        ++pal_frame;
+        if (pal_log && pal_frame % 300 == 0) {
+            rt_log("palprev %u: %llu loads, %llu with a previous value, %llu shared keys, %llu new, %llu jumps; "
+                   "keys' clashes: +0 %llu, +4 %llu, +8 %llu, +0+4+8 %llu; %zu entries",
+                   pal_frame, (unsigned long long)pal_st.loads, (unsigned long long)pal_st.sent, (unsigned long long)pal_st.clash,
+                   (unsigned long long)pal_st.fresh, (unsigned long long)pal_st.jump, (unsigned long long)pal_ks[0].clash,
+                   (unsigned long long)pal_ks[1].clash, (unsigned long long)pal_ks[2].clash, (unsigned long long)pal_ks[3].clash,
+                   pal.size());
+            pal_st = PalStats{};
+            for (auto& k : pal_ks) k.clash = 0;
+        }
+        for (auto& k : pal_ks) k.seen.clear();
+        if (pal_frame % 64 == 0)                             // entries not seen for a while
+            for (auto it = pal.begin(); it != pal.end();) it = pal_frame - it->second.fcur > 8 ? pal.erase(it) : std::next(it);
+    }
+    uint32_t it = pal_item, base = ld16(it + 0xE), bl = ld16(it + 0x10);
+    uint32_t off = (bl != 0xFFFF && n >= bl && (bl > base || n < base)) ? 0x10000 | ((n - bl) & 0xFFFF) : (n - base) & 0xFFFF;
+    uint32_t i0 = ld32(it), i4 = ld32(it + 4), i8 = ld32(it + 8);
+    uint64_t key = pal_mix(pal_mix(pal_mix(pal_mix(1469598103934665603ull, i0), i4), i8), off);
+    if (pal_log) {
+        uint64_t ks[4] = {(uint64_t)i0 << 20 ^ off, (uint64_t)i4 << 20 ^ off, (uint64_t)i8 << 20 ^ off, key};
+        for (int k = 0; k < 4; ++k) {
+            auto [e, fresh] = pal_ks[k].seen.emplace(ks[k], n);
+            if (!fresh && e->second != n) ++pal_ks[k].clash;
+        }
+    }
+    ++pal_st.loads;
+    uint32_t a = ctx + n * 0x54, w[12];
+    for (int i = 0; i < 12; ++i) w[i] = ld32(a + 4 * i);
+    PalEntry& e = pal[key];
+    if (e.fcur != pal_frame) {
+        if (e.fcur) {
+            std::memcpy(e.prev, e.cur, sizeof e.cur);
+            e.fprev = e.fcur;
+            e.clash_prev = e.clash;
+        }
+        std::memcpy(e.cur, w, sizeof w);
+        e.fcur = pal_frame;
+        e.ncur = n;
+        e.clash = false;
+    } else if (e.ncur != n) {
+        e.clash = true;
+    }
+    if (e.clash || e.clash_prev) { ++pal_st.clash; return; }
+    if (e.fprev != pal_frame - 1) { ++pal_st.fresh; return; }
+    float t[6];
+    for (int i = 0; i < 3; ++i) { std::memcpy(&t[i], &w[4 * i + 3], 4); std::memcpy(&t[3 + i], &e.prev[4 * i + 3], 4); }
+    if (std::fabs(t[0] - t[3]) + std::fabs(t[1] - t[4]) + std::fabs(t[2] - t[5]) > 300.0f) { ++pal_st.jump; return; }
+    ++pal_st.sent;
+    ppc_mmio_write(0xCC008000, 0x10, 1);
+    ppc_mmio_write(0xCC008000, 13u << 16 | XF_HOST_PREV, 4);
+    ppc_mmio_write(0xCC008000, n, 4);
+    for (int i = 0; i < 12; ++i) ppc_mmio_write(0xCC008000, e.prev[i], 4);
+    ppc_mmio_write(0xCC008000, xf_prev_sum(w, 12), 4);
+}
+
 #ifdef SWBF3_PGO_GEN
 extern "C" void __gcov_dump(void);
 #endif
@@ -385,33 +502,37 @@ void mem_watch() {
     }
 }
 
-// SWBF3_WATCH=LO:HI (guest hex): log each new writing instruction into [LO, HI) with the
+// SWBF3_WATCH=LO:HI[,LO:HI...] (guest hex, up to 4 ranges): log each new writing instruction into one with the
 // guest backtrace and the host RIP. The host page(s) are made read-only; a
 // write faults, is logged, and is let through by single-stepping it with the
 // page writable (another thread's write in that one instruction slips by).
 #ifdef _WIN32
-uint32_t g_watch_lo, g_watch_hi;
-uintptr_t g_watch_page0, g_watch_pages;
-thread_local bool t_watch_rearm;
-void watch_protect(DWORD prot) { DWORD old; VirtualProtect((void*)g_watch_page0, g_watch_pages, prot, &old); }
+struct WatchRange { uint32_t lo, hi; uintptr_t page0, pages; };
+WatchRange g_watch[4];
+int g_nwatch = 0;
+thread_local int t_watch_rearm = -1;
+void watch_protect(const WatchRange& w, DWORD prot) { DWORD old; VirtualProtect((void*)w.page0, w.pages, prot, &old); }
 LONG WINAPI watch_handler(EXCEPTION_POINTERS* ep) {
     const EXCEPTION_RECORD* r = ep->ExceptionRecord;
-    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_watch_rearm) {
-        t_watch_rearm = false;
-        watch_protect(PAGE_READONLY);
+    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_watch_rearm >= 0) {
+        watch_protect(g_watch[t_watch_rearm], PAGE_READONLY);
+        t_watch_rearm = -1;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 || !r->ExceptionInformation[0])
         return EXCEPTION_CONTINUE_SEARCH;
     uintptr_t a = (uintptr_t)r->ExceptionInformation[1];
-    if (a < g_watch_page0 || a - g_watch_page0 >= g_watch_pages) return EXCEPTION_CONTINUE_SEARCH;
+    int wi = 0;
+    while (wi < g_nwatch && (a < g_watch[wi].page0 || a - g_watch[wi].page0 >= g_watch[wi].pages)) ++wi;
+    if (wi == g_nwatch) return EXCEPTION_CONTINUE_SEARCH;
+    const WatchRange& w = g_watch[wi];
     uint32_t g = (uint32_t)(a - (uintptr_t)g_mem);
     static std::mutex mu;
     static std::vector<DWORD64> seen;                 // one report per writing instruction
     bool report = false;
-    if (g >= g_watch_lo && g < g_watch_hi) {
+    if (g >= w.lo && g < w.hi) {
         std::lock_guard<std::mutex> lk(mu);
-        if (seen.size() < 32 && std::find(seen.begin(), seen.end(), ep->ContextRecord->Rip) == seen.end()) {
+        if (seen.size() < 64 && std::find(seen.begin(), seen.end(), ep->ContextRecord->Rip) == seen.end()) {
             seen.push_back(ep->ContextRecord->Rip);
             report = true;
         }
@@ -421,18 +542,24 @@ LONG WINAPI watch_handler(EXCEPTION_POINTERS* ep) {
                (unsigned long long)(ep->ContextRecord->Rip - (uintptr_t)GetModuleHandleA(nullptr)));
         if (t_ppc) rt_backtrace(*t_ppc, stderr, 12);
     }
-    watch_protect(PAGE_READWRITE);
-    t_watch_rearm = true;
+    watch_protect(w, PAGE_READWRITE);
+    t_watch_rearm = wi;
     ep->ContextRecord->EFlags |= 0x100;          // trap after this one store
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 void write_watch(const char* spec) {
-    if (std::sscanf(spec, "%x:%x", &g_watch_lo, &g_watch_hi) != 2 || g_watch_hi <= g_watch_lo) { rt_log("watch: bad SWBF3_WATCH"); return; }
-    g_watch_page0 = ((uintptr_t)g_mem + g_watch_lo) & ~(uintptr_t)0xFFF;
-    g_watch_pages = (((uintptr_t)g_mem + g_watch_hi + 0xFFF) & ~(uintptr_t)0xFFF) - g_watch_page0;
+    for (const char* p = spec; p && *p && g_nwatch < 4; p = std::strchr(p, ',') ? std::strchr(p, ',') + 1 : nullptr) {
+        WatchRange& w = g_watch[g_nwatch];
+        if (std::sscanf(p, "%x:%x", &w.lo, &w.hi) != 2 || w.hi <= w.lo) { rt_log("watch: bad SWBF3_WATCH"); return; }
+        w.page0 = ((uintptr_t)g_mem + w.lo) & ~(uintptr_t)0xFFF;
+        w.pages = (((uintptr_t)g_mem + w.hi + 0xFFF) & ~(uintptr_t)0xFFF) - w.page0;
+        ++g_nwatch;
+    }
     AddVectoredExceptionHandler(1, watch_handler);
-    watch_protect(PAGE_READONLY);
-    rt_log("watch: writes to %08X..%08X", g_watch_lo, g_watch_hi);
+    for (int i = 0; i < g_nwatch; ++i) {
+        watch_protect(g_watch[i], PAGE_READONLY);
+        rt_log("watch: writes to %08X..%08X", g_watch[i].lo, g_watch[i].hi);
+    }
 }
 #else
 void write_watch(const char*) { rt_log("watch: Windows only"); }
@@ -444,6 +571,39 @@ void install() {
         std::thread([d = std::atof(s)] { std::this_thread::sleep_for(std::chrono::duration<double>(d)); __gcov_dump(); rt_log("pgo: profile written"); }).detach();
 #endif
     if (std::getenv("SWBF3_STATS")) { std::setvbuf(stdout, nullptr, _IONBF, 0); std::thread(stats_main).detach(); }
+    if (!std::getenv("SWBF3_NO_VIEW") && !pal_off) {
+        o_palset = rt_override(0x803E2D30, "an item's palette matrices (+ their previous values into the FIFO, R3)", [](PPCContext& c) {
+            if (!video_wants_motion()) { o_palset(c); return; }
+            ++pal_depth;
+            pal_item = 0;
+            o_palset(c);
+            --pal_depth;
+            pal_item = 0;
+        });
+        o_palitem = rt_override(0x803E29F8, "a draw item by index (R3: which item 803E2D30 loads)", [](PPCContext& c) {
+            o_palitem(c);
+            if (pal_depth) pal_item = c.r[3];
+        });
+        o_copydisp = rt_override(0x8049E0B0, "GXCopyDisp (R3: a frame's end, for the previous matrices)", [](PPCContext& c) {
+            ++pal_copies;
+            o_copydisp(c);
+        });
+        o_ldpos = rt_override(0x804A0D0C, "GXLoadPosMtxIndx (R3: the matrix's previous value first)", [](PPCContext& c) {
+            if (pal_depth) pal_load(c.r[3] & 0xFFFF);
+            o_ldpos(c);
+        });
+    }
+    if (!std::getenv("SWBF3_NO_VIEW"))
+        o_view = rt_override(0x803E2678, "the pass's view (+ into the FIFO for the renderer)", [](PPCContext& c) {
+            o_view(c);
+            if (video_wants_motion()) view_to_fifo();
+        });
+    // SWBF3_TRACE_AT=T: the GX commands of the first frame after T seconds to gxtrace_N.txt (as F12)
+    if (const char* e = std::getenv("SWBF3_TRACE_AT"))
+        std::thread([](double t) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(t));
+            gx_trace_next_frame();
+        }, std::atof(e)).detach();
     o_poll = rt_override(0x80468248, "inputHW_PollControllers (+ PC motion pulses)", [](PPCContext& c) {
         // a pulse holds for kHold polls: about 100 ms, as long as a real flick reads
         static uint32_t age[32];
@@ -538,6 +698,35 @@ void install() {
         o_periodic(c);
     });
     rt_override(0x80463AC8, "Remote speaker alarm handler (a no-op: second line, the alarm is never armed)", [](PPCContext&) {});
+    // The OS handler tables in low memory: OSExceptionTable (80003000, 16
+    // entries) and __OSInterruptHandlerTable (80003040, 32). On the other port
+    // long matches clobbered entries with data ("OS callback pointer overwritten
+    // with data", 0.5.0 spec). Before each interrupt dispatch every non-zero
+    // entry must be a guest function; one that is not is logged (the first time
+    // with the 256 bytes at 80003000; SWBF3_WATCH=80003000:80003100 names the
+    // writer) and put back to its last good value (0 if it never had one).
+    // 800030C0.. is OS data, not pointers: not checked. Idea credit: SWBF3-PC
+    // 0.5.0 spec; our code.
+    o_dispatch = rt_override(0x8048ACA4, "__OSDispatchInterrupt (handler tables checked first)", [](PPCContext& c) {
+        static uint32_t good[48];
+        for (int i = 0; i < 48; ++i) {
+            uint32_t at = 0x80003000 + 4 * i, h = ld32(at);
+            if (!h || ppc_lookup(h)) { good[i] = h; continue; }
+            static bool said = false;
+            rt_log("os: handler table entry %08X = %08X is not a guest function: restored to %08X", at, h, good[i]);
+            if (!said) {
+                said = true;
+                for (uint32_t r = 0; r < 0x100; r += 32) {
+                    char line[128];
+                    int n = std::snprintf(line, sizeof line, "  %08X:", 0x80003000 + r);
+                    for (uint32_t k = 0; k < 32; k += 4) n += std::snprintf(line + n, sizeof line - n, " %08X", ld32(0x80003000 + r + k));
+                    rt_log("%s", line);
+                }
+            }
+            st32(at, good[i]);
+        }
+        o_dispatch(c);
+    });
     // W8: a saber hero on foot ran the way the stick pointed when it was
     // pressed, not where the camera faces. melee_component_bf::vf43 (8014FC04,
     // (this, out vec2)) builds the hero's move: locked on (8006B460), the
