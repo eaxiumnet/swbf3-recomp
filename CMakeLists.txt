@@ -6,12 +6,15 @@
 #   wiiboot    the full runtime (OS, GX, IOS, audio, video). Only when SDL3 is
 #              found (-DCMAKE_PREFIX_PATH=<SDL3>); target of M1.
 cmake_minimum_required(VERSION 3.20)
-project(swbf3_recomp CXX)
+project(swbf3_recomp C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(SWBF3_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/recomp" CACHE PATH "wiikit recompiler output")
 set(WIIKIT_RUNTIME "${CMAKE_CURRENT_SOURCE_DIR}/third_party/wiikit/runtime")
+# MEM2 size (wiikit mem.h; the console has 64 MiB)
+set(SWBF3_MEM2_SIZE "0x10000000" CACHE STRING "emulated MEM2 bytes")
+add_compile_definitions(WIIKIT_MEM2_SIZE=${SWBF3_MEM2_SIZE}u)
 
 if(NOT EXISTS "${SWBF3_GEN_DIR}/funcs.h")
   message(FATAL_ERROR "No generated code in ${SWBF3_GEN_DIR}: run tools/recomp_swbf3.py first")
@@ -44,12 +47,41 @@ if(SDL3_FOUND)
   set(_rt ${WIIKIT_RUNTIME})
   add_library(wiikit_hw OBJECT ${_rt}/os.cpp ${_rt}/hw.cpp ${_rt}/gx.cpp ${_rt}/ios.cpp ${_rt}/sysconf.cpp
               ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/ax.cpp ${_rt}/audio.cpp
-              ${_rt}/video.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
+              ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp
+              # the renderer: wiikit's video.cpp split into a frontend and backends (docs/renderer_plan.md)
+              src/render/video.cpp src/render/video_gl.cpp)
   target_include_directories(wiikit_hw PUBLIC ${_rt})
   target_link_libraries(wiikit_hw PUBLIC SDL3::SDL3)
   if(NOT MSVC)
-    target_compile_options(wiikit_hw PRIVATE -g)      # host stacks in gdb when a boot hangs
-    target_compile_options(wiikit_core PRIVATE -g)
+    # -g: host stacks in gdb when a boot hangs. -O2 for the runtime (the GX
+    # decoder and texture hashing run on the game thread): the generated code
+    # stays at the build type's -O1 (its size makes -O2 slow to build)
+    target_compile_options(wiikit_hw PRIVATE -g -O2)
+    target_compile_options(wiikit_core PRIVATE -g -O2)
+  endif()
+  # The Vulkan backend (docs/renderer_plan.md): NVRHI, glslang and Vulkan-Headers in deps/
+  # (tools/get_render_deps.sh). NVRHI's D3D12 backend does not build with MinGW (its
+  # d3d12.h methods that return structs), so D3D12 is off here.
+  set(_deps ${CMAKE_CURRENT_SOURCE_DIR}/deps)
+  if(EXISTS ${_deps}/nvrhi/CMakeLists.txt AND EXISTS ${_deps}/glslang/CMakeLists.txt AND EXISTS ${_deps}/Vulkan-Headers/CMakeLists.txt)
+    set(NVRHI_WITH_DX12 OFF CACHE BOOL "" FORCE)
+    set(NVRHI_WITH_VALIDATION OFF CACHE BOOL "" FORCE)
+    set(NVRHI_INSTALL OFF CACHE BOOL "" FORCE)
+    set(NVRHI_FETCH_VULKAN_HEADERS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+    set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+    set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    add_subdirectory(${_deps}/Vulkan-Headers ${CMAKE_BINARY_DIR}/deps/Vulkan-Headers EXCLUDE_FROM_ALL)
+    add_subdirectory(${_deps}/nvrhi ${CMAKE_BINARY_DIR}/deps/nvrhi EXCLUDE_FROM_ALL)
+    add_subdirectory(${_deps}/glslang ${CMAKE_BINARY_DIR}/deps/glslang EXCLUDE_FROM_ALL)
+    target_sources(wiikit_hw PRIVATE src/render/video_vk.cpp)
+    target_compile_definitions(wiikit_hw PRIVATE SWBF3_VULKAN=1)
+    target_link_libraries(wiikit_hw PUBLIC nvrhi_vk nvrhi glslang glslang-default-resource-limits SPIRV Vulkan::Headers)
+    message(STATUS "renderer: Vulkan backend on")
+  else()
+    message(STATUS "renderer: Vulkan backend off (run tools/get_render_deps.sh)")
   endif()
   add_executable(wiiboot ${_rt}/wiiboot.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/swbf3_layer.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/src/swbf3_audio.cpp)

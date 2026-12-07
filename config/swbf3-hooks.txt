@@ -28,3 +28,7 @@ MIXInit                      # A1: its table is sized for the voice count
 # gameplay fixes from the 0.4.3 backlog (docs/fixes.md); each is switched in config/overrides.txt
 803871C8   # 4x4 point transform: ai_flying_sidestep (only at two call sites in 8004A2B4)
 800DEC24   # effect spawn by name (mgr, name, ...) -> handle: SWBF3_FXLOG (the W1 check, docs/fixes.md)
+803A3134   # memAlloc's allocator: log a failed allocation (src/swbf3_layer.cpp)
+804B188C   # MEMAllocFromExpHeapEx: the same
+80485634   # OSSetPeriodicAlarm: SWBF3_ALARMLOG
+80463AC8   # the Remote speaker alarm handler: skipped (src/swbf3_layer.cpp)

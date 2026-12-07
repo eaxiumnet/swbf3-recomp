@@ -18,3 +18,4 @@
 8046AF8C=on   # inputHW_MotionQueryB: dodge / barrel rolls from PC actions
 # Gameplay fixes (docs/fixes.md)
 803871C8=on   # ai_flying_sidestep (W2): rotation only for the pilot side-step way at 8004A470/8004A544
+80463AC8=on   # the Remote speaker alarm (150 Hz): skipped, there is no speaker

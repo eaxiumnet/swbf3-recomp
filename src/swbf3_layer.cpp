@@ -16,7 +16,8 @@
 #include <cstdio>
 
 namespace {
-PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn;
+PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
+    o_alloc, o_expalloc, o_periodic;
 float ldf32(uint32_t a) { uint32_t u = ld32(a); float f; std::memcpy(&f, &u, 4); return f; }
 void stf32(uint32_t a, float f) { uint32_t u; std::memcpy(&u, &f, 4); st32(a, u); }
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
@@ -251,6 +252,28 @@ void pad_main() {
     }
 }
 
+// SWBF3_MEMWATCH=1: every 2 s, the engine's heaps (0x50-byte records at 8082CC98)
+// and the free bytes of the MEM1 expanded heap hw allocates from (*(80971318+0x78)).
+void mem_watch() {
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        std::string row;
+        for (uint32_t h = 0; h < 64; ++h) {
+            uint32_t e = 0x8082CC98 + h * 0x50;
+            if (!ld8(e)) continue;
+            char b[64];
+            std::snprintf(b, sizeof b, " [%u] %08X/%08X/%08X", h, ld32(e + 4), ld32(e + 0x10), ld32(e + 0x14));
+            row += b;
+        }
+        uint32_t heap = ld32(0x80971318 + 0x78), free = 0, big = 0, n = 0;
+        if (heap >= 0x80000000 && heap < 0x81800000)
+            for (uint32_t b = ld32(heap + 0x3C); b && n < 100000; b = ld32(b + 0xC), ++n) {
+                uint32_t sz = ld32(b + 4); free += sz; big = std::max(big, sz);
+            }
+        rt_log("memwatch: mem1 heap %08X free %u (largest %u, %u blocks); engine heaps%s", heap, free, big, n, row.c_str());
+    }
+}
+
 void install() {
     o_poll = rt_override(0x80468248, "inputHW_PollControllers (+ PC motion pulses)", [](PPCContext& c) {
         // a pulse holds for kHold polls: about 100 ms, as long as a real flick reads
@@ -325,6 +348,18 @@ void install() {
         }, std::string(e)).detach();
     if (const char* s = std::getenv("SWBF3_SCRIPT")) std::thread(script_main, std::string(s)).detach();
     else if (!std::getenv("SWBF3_NO_PAD")) std::thread(pad_main).detach();
+    // The game's Remote-speaker alarm (armed at 80462498 by OSSetPeriodicAlarm,
+    // every 405000 ticks: 150 Hz) runs 80463AC8, which for each of 4 channels
+    // (80A3C9E0 + 0x80 n) pulls AX's Remote samples, ADPCM-encodes them and sends
+    // them (80466088). We have no Remote speaker; the alarm does nothing here.
+    // Idea credit: SWBF3-PC 0.4.4 (stopping wii_remote_speaker_alarm); our code.
+    rt_override(0x80463AC8, "Remote speaker alarm 150 Hz (skipped: no speaker)", [](PPCContext&) {});
+    if (std::getenv("SWBF3_ALARMLOG"))
+        o_periodic = ppc_hook("OSSetPeriodicAlarm", [](PPCContext& c) {   // (alarm, start u64 r5:r6, period r7:r8, handler r9)
+            rt_log("alarm: periodic %08X period %08X%08X handler %08X from %08X", c.r[3], c.r[7], c.r[8], c.r[9], c.lr);
+            o_periodic(c);
+        });
+    if (std::getenv("SWBF3_MEMWATCH")) std::thread(mem_watch).detach();
     if (std::getenv("SWBF3_GPWATCH")) {
         std::thread(gp_watch).detach();
         o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {
@@ -337,6 +372,31 @@ void install() {
             o_hang(c);
         });
     }
+    // A level load that runs the game heap dry crashes later at a small address
+    // (the engine does not check): say so where it happens.
+    o_alloc = rt_override(0x803A3134, "memAlloc's allocator (logs a failure)", [](PPCContext& c) {
+        uint32_t size = c.r[3], heap = c.r[4], group = c.r[5], file = c.r[7], line = c.r[8], lr = c.lr;
+        o_alloc(c);
+        static int n = 0;
+        if (!c.r[3] && size && n++ < 20) {
+            rt_log("memAlloc: %u bytes from heap %08X (group %08X) failed (%s:%u, called from %08X)", size, heap, group,
+                   file > 0x80000000 && file < 0x81800000 ? guest_str(file).c_str() : "?", line, lr);
+            if (n == 1 && std::getenv("SWBF3_MEMLOG"))   // the engine's allocator table, 0x28 bytes a handle
+                for (uint32_t h = 0; h < 0x100; ++h) {
+                    uint32_t e = 0x8082E098 + h * 0x28;
+                    if (!ld32(e) && !ld32(e + 0x14)) continue;
+                    std::string row;
+                    for (uint32_t k = 0; k < 0x28; k += 4) { char b[12]; std::snprintf(b, sizeof b, " %08X", ld32(e + k)); row += b; }
+                    rt_log("memAlloc: handle %02X:%s", h, row.c_str());
+                }
+        }
+    }, true);
+    o_expalloc = rt_override(0x804B188C, "MEMAllocFromExpHeapEx (logs a failure)", [](PPCContext& c) {
+        uint32_t heap = c.r[3], size = c.r[4], lr = c.lr;
+        o_expalloc(c);
+        static int n = 0;
+        if (!c.r[3] && size && n++ < 20) rt_log("MEMAllocFromExpHeapEx: %u bytes from %08X failed (called from %08X)", size, heap, lr);
+    }, true);
     if (std::getenv("SWBF3_DVDLOG"))
         o_path_to_entry = ppc_hook("DVDConvertPathToEntrynum", [](PPCContext& c) {
             std::string path = guest_str(c.r[3]);
@@ -369,6 +429,11 @@ void install() {
     // callback once a frame is complete, never moves: a freeze (with the
     // audio silent) in about half the menu walks. Held on the host instead.
     if (!std::getenv("SWBF3_FIFO_OVERFLOW")) gx_set_fifo_overflow(false);
+    // The engine draws "[ART] No lights setup" (80702D18) and "[ART] Only 1
+    // directional light" (80702D30) over the picture when a scene's lighting
+    // data is short (the shipped frontend, some maps): artists' debug text.
+    // Emptied (SWBF3_ART_WARNINGS=1 keeps them).
+    if (!std::getenv("SWBF3_ART_WARNINGS")) { st8(0x80702D18, 0); st8(0x80702D30, 0); }
     // KPADRead's body strides its samples by 0x84 (mulli r5, r30, 0x84 at
     // 804D1958): the Aug 2007 KPAD's KPADStatus.
     wpad_set_kpad_status_size(0x84);
