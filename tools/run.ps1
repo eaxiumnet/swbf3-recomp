@@ -7,7 +7,7 @@
   -Data is YOUR game's extracted disc folder (it holds sys\main.dol, files\,
   disc\, ticket.bin, tmd.bin, cert.bin). It is only read, never written.
   First run: applies patches\wiikit-local.patch, clones the Vulkan renderer's
-  sources (NVRHI, glslang, Vulkan-Headers, pinned), downloads SDL3 and the symbol
+  sources (NVRHI, glslang, Vulkan-Headers, the FidelityFX SDK's FSR files, pinned), downloads SDL3 and the symbol
   table (pinned, sha256-checked) into deps\, recompiles main.dol into build\,
   builds wiiboot, makes the run folder (default .\run) with Dolphin's free
   fonts and DSP coefficients. Later runs just start the game.
@@ -90,10 +90,24 @@ if ($Rebuild -or -not (Test-Path $Exe)) {
         if ($LASTEXITCODE) { cmd /c "git -C `"$dir`" fetch -q origin 2>nul"; cmd /c "git -C `"$dir`" checkout -q $($d[2]) 2>nul" }
         if ($LASTEXITCODE) { Fail "$($d[0]): cannot check out $($d[2])" }
     }
+    # AMD FidelityFX SDK 2.4.0 for FSR (as tools/get_render_deps.sh): the ffx API headers (MIT) and the
+    # two signed Vulkan DLLs (AMD's licence: binary redistribution allowed), sparse, without the samples
+    Step 'FSR: FidelityFX SDK 2.4.0 (headers and the Vulkan DLLs)'
+    $ffx = Join-Path $Deps 'FidelityFX-SDK'
+    if (-not (Test-Path (Join-Path $ffx '.git'))) {
+        cmd /c "git clone -q --filter=blob:none --no-checkout https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK `"$ffx`" 2>nul"
+        if ($LASTEXITCODE) { Fail 'git clone FidelityFX-SDK failed' }
+    }
+    cmd /c "git -C `"$ffx`" sparse-checkout set --no-cone /Kits/FidelityFX/api/include/ /Kits/FidelityFX/upscalers/include/ /Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll /Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll /Kits/FidelityFX/docs/license.md /3rdpartynotice.md 2>nul"
+    cmd /c "git -C `"$ffx`" checkout -q 7539ae8b6568ad29ed78a753404351daf3b5cca7 2>nul"
+    if ($LASTEXITCODE) { Fail 'FidelityFX-SDK: cannot check out v2.4.0 (7539ae8)' }
     $np = Join-Path $Repo 'patches\nvrhi-swbf3.patch'
     $nv = Join-Path $Deps 'nvrhi'
     cmd /c "git -C `"$nv`" apply --reverse --check `"$np`" 2>nul"
-    if ($LASTEXITCODE) { cmd /c "git -C `"$nv`" apply `"$np`" 2>nul"; if ($LASTEXITCODE) { Fail 'patches\nvrhi-swbf3.patch does not apply' } }
+    if ($LASTEXITCODE) {                                   # not applied, or an older version: from the pinned files
+        cmd /c "git -C `"$nv`" checkout -q -- . 2>nul"
+        cmd /c "git -C `"$nv`" apply `"$np`" 2>nul"; if ($LASTEXITCODE) { Fail 'patches\nvrhi-swbf3.patch does not apply' }
+    }
 
     $sym = Join-Path $Deps 'guest_symbols_r2.91120a.tsv'
     Get-Pinned 'https://raw.githubusercontent.com/eaxiumnet/swbf3-revival/6992099770589cf7f6e97a0083abcb924b1c20d9/dumps/symbols/guest_symbols_r2.91120a.tsv' `

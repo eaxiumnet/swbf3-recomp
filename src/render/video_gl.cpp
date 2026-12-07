@@ -43,7 +43,7 @@ constexpr int EFB_W = 640, EFB_H = 528;
 using Clock = std::chrono::steady_clock;
 
 // ---- GX state, as the record left it --------------------------------------------------------
-uint32_t bp[0x100], xf[0x1058];
+uint32_t bp[0x100], xf[XF_HOST_END];          // XF and the host words a port injects (video.h)
 uint32_t xf_lo = 0, xf_hi = 0x1058;                // XF words not yet uploaded
 int32_t tev_reg[4][4], tev_konst[4][4];
 
@@ -848,6 +848,7 @@ void exec(const std::vector<uint8_t>& data) {
         }
         case VC_FRAME: break;
         case VC_DRAWDONE: gx_draw_done_reached(); break;
+        case VC_XFPREV: { rd<uint16_t>(p); uint16_t n = rd<uint16_t>(p); p += 4u * n; break; }   // motion vectors: not used here
         default: rt_die("video: bad record byte %02X", p[-1]);
         }
     }

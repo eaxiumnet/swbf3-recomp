@@ -83,7 +83,7 @@ property). The rest keep their hash. Results on the tested copies:
 ```sh
 odf dump <LVL>/SIDE <LVL>/INGAME.LVL -o classes.json      # every entc/wpnc/ordc/expc class
 odf unit rep_inf_ep3_rifleman <LVL>/SIDE <LVL>/INGAME.LVL -o unit.json
-odf map mapping.json <LVL>/SIDE <LVL>/INGAME.LVL -o edits.tsv
+odf map mapping.json <LVL>/SIDE <LVL>/INGAME.LVL -o res_edits.tsv
 ```
 
 `dump` lists each class (LVL, kind, name, BASE, props in file order). Property keys are
@@ -104,8 +104,27 @@ engineered BF2 rifle (80 damage, 0.2 s, 50 rounds, 160 m/s for 0.8 s).
 | `bulletSpeed`, `bulletExpireTime` | ordnance `Velocity` (m/s), `LifeSpan` (s) |
 | `inaccuracyMax`, `inaccuracyIncreasePerBullet`, `inaccuracyDecreaseRate` | tan of `SpreadLimit`, `SpreadPerShot`, `SpreadRecoverRate` (opt-in; the two spread models differ) |
 
-`scripts/res_edit.py` writes such edits into a decompiled manager `.res` (instance block
-`<kind> <gun>`, sub-block `fireInfo`; a missing field is added and overrides the template's).
+Its rows (gun, block, field, value, source) prefixed with the `.war` path are the rows of a
+mod's `res_edits.tsv`; `tools/setup_run.py` applies all enabled mods' rows to one decompiled copy and
+compiles once (`tools/res_edits.py`, `docs/MODDING.md` "Composable `.res` edits"), so
+`71-bf2-rifles` stacks with `60-bolt-range`.
+
+## Elite Squadron (PSP) sounds: `scripts/psp_es.py`
+
+```sh
+PSP_ES_DIR=<extracted PSP_GAME/USRDIR> py -3 -I scripts/psp_es.py sfx OUT [name_part ...]   # GMSND.ASR VAG effects
+PSP_ES_DIR=... FFMPEG=<ffmpeg >= 4> py -3 -I scripts/psp_es.py stream OUT G2S S2G             # SOUNDS/STREAMS/*.AT3
+```
+
+`sfx` walks the Asura container's `RSCF` type-3 resources (Sony VAGp, PS-ADPCM mono, mostly
+11,025 Hz) and decodes them; `stream` has ffmpeg decode the ATRAC3+ streams (stereo 44.1 kHz).
+The old ffmpeg builds that lack ATRAC3+ are refused (`-version` checked).
+
+## Voice lines: `scripts/voice_line.py`
+
+Any 16-bit WAV -> a named SWBF3 line: trim, loudness match (to the target, or `--level-from`
+other lines when the target is a placeholder), `dsp encode --like` the target, and the
+subtitle in every `strings_*.bs` entry that plays the line. See `docs/voice_lines.md`.
 
 ## The mods built with these tools
 
@@ -113,8 +132,10 @@ engineered BF2 rifle (80 damage, 0.2 s, 50 rounds, 160 m/s for 0.8 s).
 |---|---|---|---|
 | `mods/70-bf2-menu-sound` | menu select sound (`hud/gui_select.dsp`) becomes BF2's `shell_menu_accept` from `CORE.LVL` | `SWBF2_LVL` | served (`WIIKIT_DISCLOG`), and **played**: with `WIIKIT_AXTRACE`, `scripts/ax_match.py` found the AX voice output equal to the new file's decode at every menu A press (540 voice frames); the original sound never |
 | `mods/71-bf2-rifles` | DC-15, E-5, E-11, A280 take BF2's rifle damage, rate, clip, bolt speed and life | `SWBF2_LVL`, `FRD_RESCOMP` | the build decompiles its own `guninfomgr.war`: only the 24 mapped lines differ; served, and an Instant Action match loads and plays (no fatal log lines). Feel in combat not judged |
+| `mods/72-es-sounds` | Elite Squadron (PSP) menu clicks (`gui_updown`, `gui_barred`, `gui_back`) and its G2S/S2G/H2S/S2H transition stings on the ship exit/reentry and hyperspace sounds (`mapping.tsv`) | `PSP_ES_DIR`, `FFMPEG` | menu half served and **played**: in an `WIIKIT_AXTRACE` menu walk + match, `ax_match.py --min-amp 1024` found the new `gui_updown` (126 voice frames, at the DOWN presses) and `gui_barred` (546) and neither original; `gui_back` was served but not pressed. Stings built, never served: no scripted run flies a ship out of atmosphere or through hyperspace |
+| `mods/73-bf2-chatter-vo` | clone (`mpl_122_clntr`, a placeholder on this disc) and droid (`mpl_122_drdtr`) "Spread out!" become BF2's clone and droid "Take cover!", loudness-matched, subtitles changed (`docs/voice_lines.md`) | `SWBF2_LVL` | served (both lines and `strings_global.bs`) and **played**: on a Bespin match the AX trace (`ax_match.py --min-amp 1024`) shows the new clone line (1,078 voice frames, several times from 161 s) and droid line (2,680, from 141 s), the original droid line never. The placeholder's own samples also show (from 239 s): 2,994 lines share that recording, so another placeholder line played. Chatter fires by chance: 1 of 11 scripted matches read both lines. Subtitle on screen not checked |
 
-Both are off by default. Build and run:
+All are off by default. Build and run:
 
 ```sh
 SWBF2_LVL=<your LVL folder> FRD_RESCOMP=<rcases tool folder> \
@@ -144,9 +165,12 @@ This workspace is MIT, like swbf3-recomp. It contains code adapted from:
 - Format references, no code taken: the DSPADPCM header as documented at
   https://wiki.axiodl.com/w/DSP_(File_Format); swbf-unmunge (PrismaticFlower, MIT) for the
   munged-file landscape. centrevilletech/battlefront-eternal (GPL-3) was not used.
+- Elite Squadron container and audio facts (Asura chunks, RSCF sounds, VAGp, AT3 headers)
+  come from our own analysis of the PSP game (`asura.py` / `at3.py`, same authors, MIT);
+  `scripts/psp_es.py` is a trimmed copy. ffmpeg (LGPL/GPL, not included) decodes ATRAC3+.
 - `FrdEmbeddedResCompiler` / `FrdEmbeddedResDecompiler` by rcases (SWBF3 modding
   community) compile the `.res` edits; not included, see `docs/MODDING.md`.
 
-Star Wars Battlefront, Battlefront II and Battlefront III and their sounds and data belong
+Star Wars Battlefront, Battlefront II, Battlefront III and Battlefront: Elite Squadron and their sounds and data belong
 to Lucasfilm / Disney and their developers (Pandemic Studios, Free Radical Design, Rebellion).
 This is a non-profit fan project; the tools only convert copies you own, on your machine.

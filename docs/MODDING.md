@@ -112,6 +112,8 @@ community, put them anywhere, set `FRD_RESCOMP`.
 | `60-bolt-range` | 0 | vehicle/turret bolts reach 400 m | `FRD_RESCOMP` |
 | `70-bf2-menu-sound` | 0 | the menu select sound becomes Battlefront II's menu accept sound | `SWBF2_LVL` |
 | `71-bf2-rifles` | 0 | the four infantry rifles take Battlefront II's rifle stats | `SWBF2_LVL`, `FRD_RESCOMP` |
+| `72-es-sounds` | 0 | Elite Squadron (PSP) menu clicks and ground/space/hyperspace transition stings | `PSP_ES_DIR`, `FFMPEG` |
+| `73-bf2-chatter-vo` | 0 | clone and droid "Spread out!" chatter becomes Battlefront II's "Take cover!" lines, subtitles too | `SWBF2_LVL` |
 | `90-example-string` | 0 | template: one changed string | nothing |
 
 ### 10-prompt-fixes
@@ -170,8 +172,8 @@ aliases it from `gendata/`), so the mod's `disc/` has it there.
 and infantry turrets, Hoth laser turret, ...) shoot bolts that expire after 56 to 300 m
 and vanish mid-air. The mod raises `bulletExpireTime` (never the speed) so that
 speed x lifetime is 400 m, in `guninfomgr.war`; inherited values come from
-`templates.war`. A gameplay change, so it is off by default. `--range` of
-`build.py` changes the 400 (run it by hand: `FRD_RESCOMP=... python -I mods/60-bolt-range/build.py --data ... --out ... --range 300`).
+`templates.war`. A gameplay change, so it is off by default. `build.py` writes the 12 changes as
+`res_edits.tsv` rows (composable edits, below). `--range` changes the 400 (run it by hand: `FRD_RESCOMP=... python -I mods/60-bolt-range/build.py --data ... --out ... --range 300`).
 
 ### 15-xbenjames-maps
 
@@ -297,6 +299,39 @@ A 20-line template: reads a string table from DATA, changes one string, writes
 it to `disc/`. It changes the main menu hint to a longer text, which also proves
 that a replacement of a different size works.
 
+### 72-es-sounds
+
+From Star Wars Battlefront: Elite Squadron (PSP, 2009), your own copy (`PSP_ES_DIR` = the extracted
+`PSP_GAME/USRDIR`; an ffmpeg >= 4 for ATRAC3+, `FFMPEG`). `mapping.tsv`:
+
+* menu: ES `ui_navigation` -> `hud/gui_updown` (cursor move), `ui_fail` -> `hud/gui_barred`,
+  `ui_cancel` -> `hud/gui_back` (VAG effects from `SOUNDS/GMSND.ASR`, 11,025 Hz, encoded at 32 kHz).
+  `gui_select` is left to `70-bf2-menu-sound`.
+* transitions (`SOUNDS/STREAMS/*.AT3`, stereo 44.1 kHz, averaged to mono 32 kHz): G2S (ground to
+  space) on the four `atmosphere_transition/ship_exit_*`, S2G on the four `ship_reentry_*_end`
+  (the `*_loop` files are kept: a sting in a loop slot would repeat through the reentry), S2H on
+  the four `hyperspace/*_into*`, H2S on the three `*_outof*`. The ES stings run 6.1 s (S2H/H2S)
+  to 7.5 s (G2S/S2G) against 2 to 6 s originals; whether the game cuts them short is untested.
+
+`--only sfx` or `--only stream` (by hand) builds one half.
+
+### 73-bf2-chatter-vo
+
+The voice-line pipeline (`tools/convert/docs/voice_lines.md`, `scripts/voice_line.py`) on the
+grenade warning "Spread out!" of two speakers (`lines.tsv`):
+
+* clone trooper `english/mpl_122_clntr.dsp`: on this disc the shared placeholder recording
+  ("This is a blank placeholder sound"; 2,994 English files are that recording, 879 of the 1,034
+  clone trooper lines). It becomes BF2's clone `rep1_inf_chatter_grenade__5` ("Take cover!"),
+  matched to the loudness of three real clone lines (the placeholder's level means nothing).
+* battle droid `mpl_122_drdtr.dsp` (a real recording): BF2's droid `cis1_inf_chatter_grenade__2`
+  ("Take cover!"), matched to the original's loudness (limited by the peak: 4 dB quieter).
+
+Both subtitles (`STR_SPEECH_MPL_122_CLNTR`, `_DRDTR`) become "Take cover!". It writes the whole
+`strings_global.bs`, as `90-example-string` does: with both on, the later folder (90) wins and
+73's subtitles are lost. With `25-muted-blank-sounds` on as well, 73 (the later folder) keeps its
+clone line; the other placeholders stay silent.
+
 ### 70-bf2-menu-sound and 71-bf2-rifles
 
 Ports from Star Wars Battlefront II (2005), built by the converters in `tools/convert`
@@ -306,9 +341,10 @@ loop flag and padding. 71 maps BF2's rifleman rifles (damage, ShotDelay, RoundsP
 bolt Velocity and LifeSpan; damage scaled from BF2's 400-health trooper to SWBF3's
 `soldier_healthcomponent` fullhealth) onto `bfdc15BR`, `bfE5Blaster`, `bfE11BR`, `bfa280BR`
 in `guninfomgr.war` (`mapping.json`); the `_up` upgrades keep SWBF3's values. BF2's damage
-falloff over the bolt's flight (80 to 50 for the rifle) is not mapped. **71 and `60-bolt-range`
-both replace the whole `guninfomgr.war`**: with both on, the later folder (71) wins and the
-bolt-range edits are lost; they cannot be combined yet.
+falloff over the bolt's flight (80 to 50 for the rifle) is not mapped. 71 and `60-bolt-range`
+both edit `guninfomgr.war` and **stack** (composable edits, below): 60 changes 12 vehicle and
+turret guns' `bulletExpireTime`, 71 four infantry rifles; with both on, the run gets one file with
+all 36 edits.
 
 ## Writing a mod
 
@@ -321,10 +357,39 @@ bolt-range edits are lost; they cannot be combined yet.
    then run wiiboot (`tools/play.sh`) with `WIIKIT_DISCLOG=1` and look for
    `disc: extract/overlay/files/<your path>`.
 
-For `.res`-based mods (managers, templates), copy `60-bolt-range/build.py`:
-`Rescomp.decompile(war)` gives the text, you edit it, `Rescomp.compile(war, res, out)`
-writes the `.war`. Keep the edit small and check it by decompiling the result
-and diffing: only the lines you meant should differ.
+### Composable `.res` edits (`res_edits.tsv`)
+
+Mods that change a manager or template `.res` should not ship the whole compiled file: two such
+mods would replace each other's file. Instead `build.py` writes `mods/NN-name/res_edits.tsv`
+(git-ignored, made from your data), one field edit per row, tab-separated:
+
+```
+war	instance	block	field	value	note
+data/bf/mgrsetup/guninfomgr.war	bfdc15BR	fireInfo	bulletDamage	0.32f	BF2 rifle
+data/bf/mgrsetup/guninfomgr.war	bfAATBlaster	fireInfo	bulletExpireTime	1.6f	bolt range 400 m
+```
+
+* `war`: the file's path under `assets/bf/embed_wi_v4`.
+* `instance`: the name in the block header `<kind> <instance>` (`default_blaster bfdc15BR`).
+* `block`: the sub-block (`fireInfo`, `fireInfoSecondary`), or `.` for the instance block itself.
+* `field`, `value`: the line `field = value`. An existing line of that field at that level is
+  replaced; otherwise the line is added and overrides the value inherited from the template.
+  A missing sub-block is created.
+
+`tools/setup_run.py` (after the `disc/` overlays) collects the rows of every enabled mod in
+folder order, decompiles each file once, applies the rows (on the same field a later folder
+wins, and the log says so), compiles once into the overlay, then decompiles that result again
+and **stops** if any line other than an edited field changed. So `setup_run.py` needs
+`FRD_RESCOMP` whenever an enabled mod has an `res_edits.tsv`. The code is `tools/res_edits.py`
+(`python tools/res_edits.py` runs its self-test). Examples: `60-bolt-range/build.py` (computes
+values from the decompiled text and diffs them into rows), `71-bf2-rifles/build.py` (rows from
+`odf map`).
+
+If you must ship a whole `.res` file instead (a structural change rows cannot express):
+`Rescomp.decompile(war, stack=True)` gives the text as the earlier enabled mods' `disc/` left it
+(`MODS_PREV_DISC`), you edit it, `Rescomp.compile(war, res, out)` writes the `.war` into `disc/`.
+Keep the edit small and check it by decompiling the result and diffing. `res_edits.tsv` rows of
+any enabled mod are then applied on top of the last such file (setup_run says so).
 
 ## Results on our build
 
@@ -343,6 +408,9 @@ Tested with wiiboot (a copy of the 2026-12-06 build), scripted input like the re
 | `30-fog-distance`, `40-tree-lod`, `60-bolt-range` | built; decompile-diff shows only the intended lines; served; Kashyyyk match loads and runs with all three. **No visual or in-play A/B was captured**: the scripted spawn looks at a hangar ceiling, so fog, tree LOD (Endor) and bolt range (needs a vehicle) are unverified |
 | `70-bf2-menu-sound` | (wiiboot of 2026-12-07, master with local changes) built from the BF2 PS2 disc; served; **plays**: an `WIIKIT_AXTRACE` run of the menu walk shows AX voice output equal, 4 samples at a time, to the new file's own decode at every menu A press (540 voice frames, `tools/convert/scripts/ax_match.py`), and the original sound nowhere |
 | `71-bf2-rifles` | (same build) built from the BF2 PS2 disc; decompile-diff shows only the 24 mapped lines; served; Instant Action match loads and plays with 70 and 71 on, no fatal log lines. Damage/rate in combat not measured |
+| `60-bolt-range` + `71-bf2-rifles` (composable edits) | setup_run applies 36 rows (12 + 24) to one `guninfomgr.war`: 45 changed lines after the compile round trip, none outside the edited fields; served with 70 on; Mustafar Instant Action loaded and played in 1 of 2 runs, the other died loading a capital-ship prop (`CCapitalShipProp::Serialise`, a NULL read), which reads no `guninfomgr` data; not seen without the mods but not ruled out either |
+| `72-es-sounds` | built from the ES ISO's files; the 3 menu sounds served; **plays**: with `WIIKIT_AXTRACE`, `ax_match.py --min-amp 1024` finds the new `gui_updown` (126 voice frames, at the DOWN presses) and `gui_barred` (546), the originals nowhere; `gui_back` not triggered by the walk. The 15 transition stings are built and encoded but **not verified**: no scripted run reaches a ship leaving or entering atmosphere or a hyperspace jump, and none of those files was read from disc |
+| `73-bf2-chatter-vo` | built from the BF2 PS2 disc; both lines and `strings_global.bs` served; **plays**: on a Bespin Instant Action match `ax_match.py --min-amp 1024` finds the new clone line (1,078 voice frames, several times from 161 s) and droid line (2,680, from 141 s) and the original droid line nowhere (the placeholder recording also shows, later, because 2,994 lines share it). Chatter is chance: 1 of 11 scripted matches (era and side vary) read these lines. The subtitle on screen was not checked |
 
 Known problems of the base build that you will meet while testing (not caused by mods):
 

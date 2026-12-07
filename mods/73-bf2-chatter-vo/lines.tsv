@@ -1,0 +1,3 @@
+# SWBF3 line (english/<line>.dsp)	BF2 sound (snd_ property sample, from SOUND/*.LVL)	new subtitle	optional: lines whose loudness to match (for a placeholder target: real lines of that speaker)
+mpl_122_clntr	rep1_inf_chatter_grenade__5	Take cover!	l01d_001_clntr,l01d_002_clntr,l01f_005_clntr
+mpl_122_drdtr	cis1_inf_chatter_grenade__2	Take cover!	
