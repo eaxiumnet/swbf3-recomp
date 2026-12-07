@@ -7,7 +7,7 @@
 resolves each mapped unit -> weapon -> ordnance through the BASE chains, and turns MaxDamage /
 ShotDelay / RoundsPerClip / Velocity / LifeSpan into SWBF3 fireInfo fields (damage scaled from
 BF2's trooper MaxHealth to SWBF3's soldier_healthcomponent fullhealth, read from templates.war).
-The rows go to edits.tsv; setup_run.py applies them with other mods' edits of guninfomgr.war
+The rows go to res_edits.tsv; setup_run.py applies them with other mods' edits of guninfomgr.war
 (tools/res_edits.py), so this stacks with 60-bolt-range. Scratch in work/ (git-ignored).
 """
 import argparse
@@ -45,5 +45,5 @@ json.dump(mapping, open(mp, "w"), indent=1)
 tsv = os.path.join(work, "map.tsv")
 ct.run(ct.tool("odf"), "map", mp, ct.find(root, "SIDE"), ct.find(root, "INGAME.LVL"), "-o", tsv)
 rows = [f"{WAR}\t{r}\n" for r in open(tsv).read().splitlines()[1:] if r.strip()]   # gun, block, field, value, source
-open(os.path.join(HERE, "edits.tsv"), "w").write("war\tinstance\tblock\tfield\tvalue\tnote\n" + "".join(rows))
-print("".join(rows), f"{len(rows)} edits in edits.tsv")
+open(os.path.join(HERE, "res_edits.tsv"), "w").write("war\tinstance\tblock\tfield\tvalue\tnote\n" + "".join(rows))
+print("".join(rows), f"{len(rows)} edits in res_edits.tsv")

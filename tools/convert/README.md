@@ -83,7 +83,7 @@ property). The rest keep their hash. Results on the tested copies:
 ```sh
 odf dump <LVL>/SIDE <LVL>/INGAME.LVL -o classes.json      # every entc/wpnc/ordc/expc class
 odf unit rep_inf_ep3_rifleman <LVL>/SIDE <LVL>/INGAME.LVL -o unit.json
-odf map mapping.json <LVL>/SIDE <LVL>/INGAME.LVL -o edits.tsv
+odf map mapping.json <LVL>/SIDE <LVL>/INGAME.LVL -o res_edits.tsv
 ```
 
 `dump` lists each class (LVL, kind, name, BASE, props in file order). Property keys are
@@ -105,7 +105,7 @@ engineered BF2 rifle (80 damage, 0.2 s, 50 rounds, 160 m/s for 0.8 s).
 | `inaccuracyMax`, `inaccuracyIncreasePerBullet`, `inaccuracyDecreaseRate` | tan of `SpreadLimit`, `SpreadPerShot`, `SpreadRecoverRate` (opt-in; the two spread models differ) |
 
 Its rows (gun, block, field, value, source) prefixed with the `.war` path are the rows of a
-mod's `edits.tsv`; `tools/setup_run.py` applies all enabled mods' rows to one decompiled copy and
+mod's `res_edits.tsv`; `tools/setup_run.py` applies all enabled mods' rows to one decompiled copy and
 compiles once (`tools/res_edits.py`, `docs/MODDING.md` "Composable `.res` edits"), so
 `71-bf2-rifles` stacks with `60-bolt-range`.
 

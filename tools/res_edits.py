@@ -1,6 +1,6 @@
 """Composable .res edits: mods declare field edits, the run folder gets one compiled file per manager.
 
-A mod's build.py writes mods/<mod>/edits.tsv (git-ignored, made from the user's data), one edit per row:
+A mod's build.py writes mods/<mod>/res_edits.tsv (git-ignored, made from the user's data), one edit per row:
 
     war <TAB> instance <TAB> block <TAB> field <TAB> value [<TAB> note]
     data/bf/mgrsetup/guninfomgr.war  bfdc15BR  fireInfo  bulletDamage  0.32f  BF2 rifle
@@ -86,7 +86,7 @@ def changed_lines(a, b):
 
 
 def apply_all(mods, data, extract):
-    """Apply every enabled mod's edits.tsv; compiled managers go to EXTRACT/overlay/files."""
+    """Apply every enabled mod's res_edits.tsv; compiled managers go to EXTRACT/overlay/files."""
     by_war = {}
     for m in mods:
         if m.on and os.path.isfile(m.edits):

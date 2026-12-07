@@ -167,7 +167,7 @@ and infantry turrets, Hoth laser turret, ...) shoot bolts that expire after 56 t
 and vanish mid-air. The mod raises `bulletExpireTime` (never the speed) so that
 speed x lifetime is 400 m, in `guninfomgr.war`; inherited values come from
 `templates.war`. A gameplay change, so it is off by default. `build.py` writes the 12 changes as
-`edits.tsv` rows (composable edits, below). `--range` changes the 400 (run it by hand: `FRD_RESCOMP=... python -I mods/60-bolt-range/build.py --data ... --out ... --range 300`).
+`res_edits.tsv` rows (composable edits, below). `--range` changes the 400 (run it by hand: `FRD_RESCOMP=... python -I mods/60-bolt-range/build.py --data ... --out ... --range 300`).
 
 ### 90-example-string
 
@@ -200,10 +200,10 @@ all 36 edits.
    then run wiiboot (`tools/play.sh`) with `WIIKIT_DISCLOG=1` and look for
    `disc: extract/overlay/files/<your path>`.
 
-### Composable `.res` edits (`edits.tsv`)
+### Composable `.res` edits (`res_edits.tsv`)
 
 Mods that change a manager or template `.res` should not ship the whole compiled file: two such
-mods would replace each other's file. Instead `build.py` writes `mods/NN-name/edits.tsv`
+mods would replace each other's file. Instead `build.py` writes `mods/NN-name/res_edits.tsv`
 (git-ignored, made from your data), one field edit per row, tab-separated:
 
 ```
@@ -223,7 +223,7 @@ data/bf/mgrsetup/guninfomgr.war	bfAATBlaster	fireInfo	bulletExpireTime	1.6f	bolt
 folder order, decompiles each file once, applies the rows (on the same field a later folder
 wins, and the log says so), compiles once into the overlay, then decompiles that result again
 and **stops** if any line other than an edited field changed. So `setup_run.py` needs
-`FRD_RESCOMP` whenever an enabled mod has an `edits.tsv`. The code is `tools/res_edits.py`
+`FRD_RESCOMP` whenever an enabled mod has an `res_edits.tsv`. The code is `tools/res_edits.py`
 (`python tools/res_edits.py` runs its self-test). Examples: `60-bolt-range/build.py` (computes
 values from the decompiled text and diffs them into rows), `71-bf2-rifles/build.py` (rows from
 `odf map`).

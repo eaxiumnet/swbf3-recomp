@@ -2,8 +2,8 @@
 
     mods/<NN-name>/mod.ini     [mod] name, author, version, description, on (1 = enabled by default)
     mods/<NN-name>/disc/...    files that replace (or add to) the game's files/ tree
-    mods/<NN-name>/build.py    optional: makes disc/ (and edits.tsv) from the user's own game data
-    mods/<NN-name>/edits.tsv   optional, written by build.py: .res field edits (tools/res_edits.py)
+    mods/<NN-name>/build.py    optional: makes disc/ (and res_edits.tsv) from the user's own game data
+    mods/<NN-name>/res_edits.tsv   optional, written by build.py: .res field edits (tools/res_edits.py)
     mods/local.ini             optional, git-ignored: [mods] <folder>=1|0 overrides `on`
 
 docs/MODDING.md is the user's guide. Mods apply in folder-name order, a later mod
@@ -34,7 +34,7 @@ class Mod:
         self.on = m.get("on", "1").strip().lower() not in ("0", "false", "no", "off")
         self.disc = os.path.join(path, "disc")
         self.build_py = os.path.join(path, "build.py")
-        self.edits = os.path.join(path, "edits.tsv")
+        self.edits = os.path.join(path, "res_edits.tsv")
 
     def built(self):
         return os.path.isfile(self.edits) or (os.path.isdir(self.disc) and any(f for _, _, f in os.walk(self.disc)))
@@ -91,7 +91,7 @@ def apply(mods, extract):
             continue
         n = 0
         if os.path.isfile(m.edits):
-            print(f"mod {m.folder} ({m.name}): .res edits from edits.tsv")
+            print(f"mod {m.folder} ({m.name}): .res edits from res_edits.tsv")
         for root, _, names in os.walk(m.disc):
             for f in names:
                 src = os.path.join(root, f)

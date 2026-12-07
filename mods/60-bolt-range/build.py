@@ -4,7 +4,7 @@
     python -I build.py --data <DATA> --out <disc> [--range 400]
 
 Decompiles guninfomgr.war and templates.war, works out the new bulletExpireTime of each gun
-(patch_res.py) and writes them to edits.tsv; setup_run.py applies them together with other mods'
+(patch_res.py) and writes them to res_edits.tsv; setup_run.py applies them together with other mods'
 edits of the same file (tools/res_edits.py). Scratch files in work/ (git-ignored).
 """
 import argparse
@@ -48,7 +48,7 @@ for op in difflib.SequenceMatcher(a=lines, b=out, autojunk=False).get_opcodes():
         inst, block = st[2], ".".join(st[3:]) or "."   # st = (gunInfoManager, gunInfos, <gun>, fireInfo)
         field, value = out[j].split("=")
         rows.append(f"{WAR}\t{inst}\t{block}\t{field.strip()}\t{value.strip()}\tbolt range {a.range} m\n")
-open(os.path.join(HERE, "edits.tsv"), "w").write("war\tinstance\tblock\tfield\tvalue\tnote\n" + "".join(rows))
+open(os.path.join(HERE, "res_edits.tsv"), "w").write("war\tinstance\tblock\tfield\tvalue\tnote\n" + "".join(rows))
 for n, s, t, nt in changes:
     print(f"{n}: {s:g} m/s x {t:g} s = {s*t:g} m -> {nt:g} s = {s*nt:g} m")
-print(f"{len(rows)} edits in edits.tsv")
+print(f"{len(rows)} edits in res_edits.tsv")
