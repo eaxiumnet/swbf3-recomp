@@ -1,0 +1,19 @@
+# source (sfx:<GMSND name> or stream:<STREAMS name>)	SWBF3 target under sound_wi_v6/	note
+sfx:sounds_menu_ui_navigation	shared/sounds/hud/gui_updown.dsp	menu cursor move
+sfx:sounds_menu_ui_fail	shared/sounds/hud/gui_barred.dsp	menu item not available
+sfx:sounds_menu_ui_cancel	shared/sounds/hud/gui_back.dsp	menu back
+stream:G2S	shared/sounds/atmosphere_transition/ship_exit_dropships.dsp	ground to space
+stream:G2S	shared/sounds/atmosphere_transition/ship_exit_gen.dsp	ground to space
+stream:G2S	shared/sounds/atmosphere_transition/ship_exit_scouts.dsp	ground to space
+stream:G2S	shared/sounds/atmosphere_transition/ship_exit_transports.dsp	ground to space
+stream:S2G	shared/sounds/atmosphere_transition/ship_reentry_dropships_end.dsp	space to ground (the *_loop files stay)
+stream:S2G	shared/sounds/atmosphere_transition/ship_reentry_gen_end.dsp	space to ground
+stream:S2G	shared/sounds/atmosphere_transition/ship_reentry_scouts_end.dsp	space to ground
+stream:S2G	shared/sounds/atmosphere_transition/ship_reentry_transports_end.dsp	space to ground
+stream:S2H	shared/sounds/hyperspace/hyperspace_large_into1.dsp	space to hyperspace
+stream:S2H	shared/sounds/hyperspace/hyperspace_small_into1.dsp	space to hyperspace
+stream:S2H	shared/sounds/hyperspace/hyperspace_small_into2.dsp	space to hyperspace
+stream:S2H	shared/sounds/hyperspace/hyperspace_small_into3.dsp	space to hyperspace
+stream:H2S	shared/sounds/hyperspace/hyperspace_large_outof1.dsp	hyperspace to space
+stream:H2S	shared/sounds/hyperspace/hyperspace_small_outof1.dsp	hyperspace to space
+stream:H2S	shared/sounds/hyperspace/hyperspace_small_outof2.dsp	hyperspace to space
