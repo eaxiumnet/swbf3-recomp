@@ -31,6 +31,7 @@
 namespace {
 
 VideoOptions opt;
+bool g_wants_motion = false;
 constexpr int EFB_W = 640, EFB_H = 528;
 using Clock = std::chrono::steady_clock;
 
@@ -724,7 +725,12 @@ void video_run(const char* title) {
 #ifdef SWBF3_VULKAN
     // GL by default; Vulkan with --renderer vulkan, until it holds up as well as GL on a loaded machine
     // (pipeline creation and present stalls seen there: docs/renderer_plan.md R1)
+    if (opt.renderer.empty() && !opt.upscale.empty() && opt.upscale != "off") {
+        opt.renderer = "vulkan";                          // the upscalers are Vulkan's (R3)
+        rt_log("video: --upscale %s: drawn with Vulkan", opt.upscale.c_str());
+    }
     if (opt.renderer == "vulkan") be = render_backend_vulkan(opt);
+    g_wants_motion = be && opt.upscale.rfind("fsr", 0) == 0;
 #endif
     if (!be && !opt.renderer.empty() && opt.renderer != "gl") rt_die("video: no renderer '%s' in this build (gl%s)", opt.renderer.c_str(),
 #ifdef SWBF3_VULKAN
@@ -755,6 +761,8 @@ void video_run(const char* title) {
     }
     rt_log("video: internal resolution x%d (EFB %d x %d)", S, EFB_W * S, EFB_H * S);
     be->init(win, S);
+    // SWBF3_MINIMIZED=1: start minimised (unattended runs; the Vulkan backend still draws and dumps)
+    if (std::getenv("SWBF3_MINIMIZED")) SDL_MinimizeWindow(win);
 
     auto t0 = Clock::now(), t_title = t0;
     uint64_t frames_then = 0;
@@ -883,3 +891,6 @@ void video_run(const char* title) {
         if (!busy) SDL_WaitSemaphoreTimeout(wake, 5);
     }
 }
+
+// R3: whether the game layer's motion hooks feed anything (a temporal upscaler on Vulkan)
+bool video_wants_motion() { return g_wants_motion; }
