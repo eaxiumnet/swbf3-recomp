@@ -250,8 +250,10 @@ handle at `sub_802BCCCC+0x90`.  No log in the seven passing runs has a fatal gue
 `run_xb/convmap_<map>/log_<n>.txt`, summary `run_xb/convmap_summary.txt`; the mismatch evidence is
 `run_xb/convmap_old_end1/log_1.txt`, `log_2.txt` and `build.log`.
 
-The table is from the fixes build `606c2ac` (09:25); the `l4b-maps` merge `32089b9` compiles
-(`linkcheck`) but this pass was not re-run on it.  Reproduce one map from this worktree:
+The table is from the fixes build `606c2ac` (09:25).  A `wiiboot` built from the merged branch
+(`0a7a13b`, with the wiikit local patch and the merged config) re-ran bf1_end1: 345 s, match, space 5,
+no fatal read (`recomp_fixes/run_merge/convmap_bf1_end1/log_1.txt`).  Reproduce one map from this
+worktree:
 
 ```sh
 cd /c/Users/Support/Downloads/SWBF3_work/recomp_l4
