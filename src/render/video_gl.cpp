@@ -641,6 +641,18 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
                      xf[0x1026], fx(0x1020), fx(0x1021), fx(0x1022), fx(0x1023), fx(0x1024), fx(0x1025),
                      v0.mtx[0], v0.pos[0], v0.pos[1], v0.pos[2], pos[0], pos[1], pos[2], c[0] / c[3], c[1] / c[3], c[3],
                      (bp[0x00] >> 10 & 15) + 1, xf[0x1009] & 3);
+        std::fprintf(lf, "    col %02X%02X%02X%02X tev c0 %06X a0 %06X c1 %06X a1 %06X order %06X ksel %06X %06X | chan %08X %08X mat %08X amb %08X | gen %06X tc %08X\n",
+                     v0.col[0][0], v0.col[0][1], v0.col[0][2], v0.col[0][3], bp[0xC0], bp[0xC1], bp[0xC2], bp[0xC3], bp[0x28], bp[0xF6], bp[0xF7], xf[0x100E], xf[0x1010], xf[0x100C], xf[0x100A],
+                     bp[0x00], xf[0x1040]);
+        uint32_t used = used_maps(bp);
+        for (int m = 0; m < 8; ++m)
+            if (used >> m & 1) {
+                int off = (m & 3) + (m >= 4 ? 0x20 : 0);
+                bool copy = map_src[m] >> 32;
+                bool found = copy ? efb_copies.count((uint32_t)map_src[m]) : texs.count((uint32_t)map_src[m]);
+                std::fprintf(lf, "    map %d %s %08X %s img0 %06X img3 %06X\n", m, copy ? "copy" : "tex", (uint32_t)map_src[m],
+                             found ? "found" : "MISSING", bp[0x88 + off], bp[0x94 + off]);
+            }
     }
     size_t bytes = (size_t)n * sizeof(GVtx);
     // a draw never straddles two quarters; offsets stay whole vertices
