@@ -113,6 +113,9 @@ render half is game code that runs even with `--no-video`).
   layout of the map list.
 * **Episode reset** (in the running match): the state setter picks a new goal; a dead agent is
   respawned first (A pulses on the spawn screen while stepping). 0.1 ms when alive.
+* **Freezes in a match**: `step()` catches the bridge timeout (no observation for 60 s), kills that
+  process, returns `truncated` and boots again on the next `reset()`. Not exercised yet (no in-match
+  freeze happened after it was added).
 * **Boot freezes**: about 3 of 18 boots froze when 4-6 instances started together (none of 5 at
   one at a time); the env kills such a process (no frame for 30 s) and boots again (3 tries).
   Stacks of two frozen processes: the game thread inside the AI interrupt in `__AXSyncPBs`
@@ -161,7 +164,7 @@ local player, AI label, flags. What is verified and what is not:
 | facing | `*(prop+0x108)+0xA0` is the soldier's left on the ground plane; forward = (-z, y, x) of it | verified against moveFB/moveLR directions |
 | on foot | its mapper read `moveFB` within 8 frames (spawned, not on a spawn screen) | verified |
 | health | `sub_80013C24(prop)` ('hlth' component): +0x80, +0x8C, flags +0x40 (Kill sets 0x200) | read; values (1.6/2.3) not understood: not health in hit points |
-| bots | AI states that set a label (`8000772C`): state+0xB4 = C (`CBFAIHumanStateMachineComponent`), C+4 = T, T+0xF0 position | the bot probe's chain; garbage for some bots (pilots, freed), filtered |
+| bots | AI states that set a label (`8000772C`): state+0xB4 = C (`CBFAIHumanStateMachineComponent`), C+4 = T, T+0xF0 position | partial: 31 AI entries listed with their state labels ("Traversing on foot", "Going to Base_CP", "Strafing Run - gunship", ...); about 10 have plausible map positions, about 15 pass the filter with (0,0,0)-ish positions and 6 are garbage/NaN (flag 0x4 only). Labels usable, positions not yet: the body is not T |
 | team, weapon, target, visible enemies | | not found yet: -1. Visible enemies can be computed in Python from positions (FOV + range), as an approximation |
 | command posts | `command_post_prop` tick (801736B0): 5 on Tatooine | listed; position from its transform unverified |
 | events | `CHealthComponent::Kill` (8007E910), `CSpawnProp::DoSpawn`/`ForceSpawn` counts | counted |
@@ -228,12 +231,21 @@ episodes each with a fresh eval instance:
 | random | 0.14 | 0 / 20 |
 | stand still | 0.00 | 0 / 10 |
 
-The pipeline learns (return 20x the random policy; policy std 1.0 -> 0.89) but does not solve the task: it
-walks toward the goal for ~3 m of the 6-12 m and stalls. Value loss fell to ~3e-4 by the end, so late
-episodes paid almost nothing: likely the agent wedged against level geometry (Tatooine spawn area, no
-teleport to clear it) or the soldier stopped answering moveFB (mid-match respawn screens). Next for this
-task: log trajectories per episode, a goal setter that samples only open ground (nav mesh or recorded
-positions), longer training, and a teleport setter once the body transform is writable.
+The pipeline learns (return 20x the random policy; policy std 1.0 -> 0.89) but does not solve the task.
+
+**Oracle check** (afterwards, one boot: a scripted policy that pushes the stick straight at the goal in the
+agent frame, logging every step) found an env bug: the observation's lateral axis was mirrored. Calibration
+(8 steps at full stick each way, 3 rounds): `moveFB`=+1 walks along the reported facing (0.7-2.1 deg off),
+-1 the opposite (177-180), `moveLR`=+1 walks +105..111 deg (atan2(z, x)) from it, -1 at -107..-110; the old
+`to_local` called -90 deg "right". Fixed (`components.to_local`, with an assert). PPO above was trained
+with the mirrored axis (a consistent remap, so still learnable, but its 20 evaluation goals are not
+comparable with later runs). With the fix the oracle reaches 2 of 5 goals (in 14 and 20 steps); in the
+other 3 it walks at the goal until it stops dead (position change ~0 for 100+ steps, alive and on foot):
+level geometry, since the goals are random points on a plane in a town with buildings. Mid-match death was
+not involved (no respawn in any episode; the local flags stayed alive/on-foot). So the env is correct and
+the toy task is partly unsolvable as set. Next for it: a goal setter that samples only reachable ground
+(recorded positions of soldiers or the nav mesh), re-train, and a teleport setter once the body
+transform is writable.
 
 ## Next phases
 

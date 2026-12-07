@@ -65,8 +65,12 @@ def heading(u):
 
 
 def to_local(d, h):
-    """World XZ vector d into the agent's frame: (right, forward)."""
-    return np.array([d[0] * h[1] - d[1] * h[0], d[0] * h[0] + d[1] * h[1]], np.float32)
+    """World XZ vector d into the agent's frame: (right, forward). 'right' = +90 deg from forward in atan2(z, x):
+    the direction move_lr=+1 walks (measured: +105..111 deg, scratch calibration in docs/rlgym.md)."""
+    return np.array([d[1] * h[0] - d[0] * h[1], d[0] * h[0] + d[1] * h[1]], np.float32)
+
+
+assert np.allclose(to_local(np.array([0.0, 1.0]), np.array([1.0, 0.0])), [1.0, 0.0])   # +90 deg is right
 
 
 # ---- state setters --------------------------------------------------------------------------
