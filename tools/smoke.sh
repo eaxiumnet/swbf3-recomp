@@ -14,7 +14,7 @@ export WIIKIT_PERF=1 WIIKIT_AUDIODUMP=$OUT/audio.wav
 export PATH=/c/ProgramData/mingw64/mingw64/bin:$PATH
 cd "$RUN" || exit 1
 rm -rf "$OUT"; mkdir -p "$OUT/frames"
-"$REPO/build/cmake-gcc/wiiboot.exe" extract --nand nand --fonts fonts --keys "$REPO/config/keys.txt" --overrides "$REPO/config/overrides.txt" \
+"${EXE:-$REPO/build/cmake-gcc/wiiboot.exe}" extract --nand nand --fonts fonts --keys "$REPO/config/keys.txt" --overrides "$REPO/config/overrides.txt" \
     --symbols "$REPO/build/recomp/symbols.tsv" --window 1280x720 --dump "$OUT/frames" --dump-every 600 \
     --quit-after "$SECS" > "$OUT/smoke.log" 2>&1
 grep -E "^perf:" "$OUT/smoke.log" | tail -3

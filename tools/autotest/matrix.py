@@ -10,15 +10,14 @@ import bf3auto as b
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--builds', required=True); ap.add_argument('--runs', type=int, default=3)
-ap.add_argument('--secs', type=float, default=185); ap.add_argument('--prefix', default='')
+ap.add_argument('--secs', type=float, default=185); ap.add_argument('--prefix', default=''); ap.add_argument('--args', default='', help='extra wiiboot args, e.g. "--renderer gl"')
 a = ap.parse_args()
 allres = {}
 for name in a.builds.split(','):
     rs = []
     for k in range(1, a.runs + 1):
-        env = b.WiiEnv(b.REPO / 'build' / name / 'wiiboot.exe', f'{a.prefix}{name}_{k}')
-        env.reset(b.TATOOINE, a.secs)
-        env.step(a.secs + 20)
+        env = b.WiiEnv(b.REPO / 'build' / name / 'wiiboot.exe', f'{a.prefix}{name}_{k}', args=a.args.split())
+        env.play()
         r = env.close()
         rs.append(r)
         w = r['match_window'] or {}

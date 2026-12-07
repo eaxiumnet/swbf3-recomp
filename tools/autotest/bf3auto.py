@@ -37,6 +37,16 @@ MENU = ';'.join(f'{t}:{b}{P}' for t, b in [(10, 'A+B'), (14, 'A'), (18, 'A'), (2
 TATOOINE = MENU + ';' + ';'.join(f'{t}:{b}{P}' for t, b in [(37, 'DOWN'), (39, 'A'), (45, 'A'), (51, 'A'), (57, 'DOWN'), (58, 'A'),
                                                             (62, 'A'), (130, 'A'), (136, 'A'), (142, 'A'), (148, 'A')])
 
+# Closed loop (SWBF3_SCRIPT_FILE: the layer runs each line the harness appends): (gate, delay s, press). The delay counts
+# from the gate flag (title, menu, match) or, with no gate, from the previous press. Same menu walk as TATOOINE, but
+# anchored on the title instead of the process start, and the faction screen is answered when the level is up.
+_d = lambda b, h=0.2: f'{b}{P}:{h}'
+TATOOINE_STEPS = [('title', 1, _d('A+B', 0.4)), (None, 4, _d('A')), (None, 4, _d('A')), (None, 3, _d('DOWN', 0.15)),
+                  (None, 1, _d('DOWN', 0.15)), (None, 1, _d('A')), (None, 3, _d('DOWN', 0.15)), (None, 1, _d('A')),
+                  (None, 10, _d('DOWN', 0.15)), (None, 2, _d('A')), (None, 6, _d('A')), (None, 6, _d('A')),
+                  (None, 6, _d('DOWN', 0.15)), (None, 1, _d('A')), (None, 4, _d('A')),
+                  ('match', 5, _d('A')), (None, 6, _d('A')), (None, 6, _d('A')), (None, 6, _d('A'))]
+
 # --- parsing (pure functions on "<t> <line>" text; selftested) ---
 FLAGS = {  # name -> regex
     'title': r'STR_NET_LAN',
@@ -110,13 +120,13 @@ def summarize(rundir, warm=40):
 
 # --- the gym ---
 class WiiEnv:
-    def __init__(self, exe, name, out=OUT, window='1280x720', dump_every=0, env=None, audio=True, stats=True):
+    def __init__(self, exe, name, out=OUT, window='1280x720', dump_every=0, env=None, audio=True, stats=True, args=()):
         self.exe, self.dir, self.window, self.dump_every = Path(exe).resolve(), Path(out) / name, window, dump_every
-        self.extra, self.audio, self.stats = env or {}, audio, stats
+        self.extra, self.audio, self.stats, self.args = env or {}, audio, stats, list(args)
         self.proc = self.f = self.t0 = None
         self.hung = self.crashed = False
 
-    def reset(self, script=TATOOINE, secs=240):
+    def reset(self, script=TATOOINE, secs=240, closed=False):
         d = self.dir
         if (d / 'extract').exists(): os.rmdir(d / 'extract')      # a junction: drop the link, never what it points to
         if d.exists(): shutil.rmtree(d)
@@ -129,11 +139,14 @@ class WiiEnv:
         subprocess.check_call(['cmd', '/c', 'mklink', '/J', str(d / 'extract'), str(BASE / 'extract')], stdout=subprocess.DEVNULL)
         if (BASE / 'shaderlist.txt').exists(): shutil.copy2(BASE / 'shaderlist.txt', d / 'shaderlist.txt')
         if (BASE / 'shadercache').exists(): shutil.copytree(BASE / 'shadercache', d / 'shadercache')
-        args = [str(self.exe), 'extract', '--nand', 'nand', '--fonts', 'fonts', '--keys', 'keys.txt',
+        args = [str(self.exe), 'extract', '--nand', 'nand', '--fonts', 'fonts', '--keys', str(REPO / 'config' / 'keys.txt'), '--overrides', str(REPO / 'config' / 'overrides.txt'),
                 '--symbols', str(SYMBOLS), '--window', self.window, '--quit-after', str(secs)]
+        args += self.args
         if not self.audio: args.append('--no-audio')
         if self.dump_every: (d / 'dump').mkdir(); args += ['--dump', 'dump', '--dump-every', str(self.dump_every)]
-        env = dict(os.environ, SWBF3_SCRIPT=script, **self.extra)
+        env = dict(os.environ, **self.extra)
+        if closed: (d / 'input.txt').write_text(''); env['SWBF3_SCRIPT_FILE'] = str(d / 'input.txt')
+        else: env['SWBF3_SCRIPT'] = script
         if self.stats: env.update(WIIKIT_PERF='1', SWBF3_STATS='1')
         env['PATH'] = r'C:\ProgramData\mingw64\mingw64\bin;' + env['PATH']
         (d / 'cmd.txt').write_text(' '.join(args) + f'\nSWBF3_SCRIPT={script}\n')
@@ -143,6 +156,37 @@ class WiiEnv:
         self.last_perf = self.last_out = self.t0
         threading.Thread(target=self._pump, daemon=True).start()
         return self.obs()
+
+    def send(self, line):
+        with open(self.dir / 'input.txt', 'a') as f: f.write(line + chr(10))
+
+    def drive(self, steps, timeout=200):
+        """Closed-loop menu walk (see TATOOINE_STEPS); False if a gate flag is not set within `timeout` s of the previous
+        press or the process ends."""
+        t_prev = time.monotonic()
+        for gate, delay, line in steps:
+            while gate and gate not in self.obs()['flags']:
+                if self.proc.poll() is not None or time.monotonic() - t_prev > timeout: return False
+                time.sleep(0.25)
+            base = time.monotonic() if gate else t_prev
+            while time.monotonic() < base + delay:
+                if self.proc.poll() is not None: return False
+                time.sleep(0.1)
+            self.send(line)
+            t_prev = time.monotonic()
+        return True
+
+    def play(self, measure_s=100, warm=40, tries=3, secs=900):
+        """reset + drive into the Tatooine match + keep running until `warm + measure_s` s after the level is up; retries a
+        run whose menu walk went wrong. -> True when the match was reached."""
+        for _ in range(tries):
+            self.reset(closed=True, secs=secs)
+            if self.drive(TATOOINE_STEPS):
+                m = self.obs()['flags'].get('match')
+                while self.proc.poll() is None and time.monotonic() - self.t0 < m + warm + measure_s: time.sleep(0.5)
+                return True
+            self.close()
+        return False
 
     def _pump(self):
         for raw in self.proc.stdout:

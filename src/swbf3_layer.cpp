@@ -190,6 +190,28 @@ void motion_main() {
     }
 }
 
+// SWBF3_SCRIPT_FILE=path: closed-loop input. Every line the file gains is a step "BUTTONS[@X,Y][:HOLD]" run at
+// once (a driver such as tools/autotest watches the log and appends the next press when the screen is ready).
+void script_file_main(std::string path) {
+    size_t done = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) continue;
+        std::string all;
+        char buf[4096];
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) all.append(buf, n);
+        std::fclose(f);
+        size_t end;
+        while ((end = all.find('\n', done)) != std::string::npos) {
+            std::string line = all.substr(done, end - done);
+            done = end + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (!line.empty()) script_main("0:" + line);
+        }
+    }
+}
+
 // A gamepad (wiikit sees one as a Classic Controller on channel 1) played as
 // the Remote + Nunchuk the game wants; docs/controls.md has the table. The
 // right stick places the pointer (centre = aim ahead, edge = turn), but only
@@ -327,8 +349,9 @@ void install() {
                 pos = end == std::string::npos ? s.size() : end + 1;
             }
         }, std::string(e)).detach();
+    if (const char* f = std::getenv("SWBF3_SCRIPT_FILE")) std::thread(script_file_main, std::string(f)).detach();
     if (const char* s = std::getenv("SWBF3_SCRIPT")) std::thread(script_main, std::string(s)).detach();
-    else if (!std::getenv("SWBF3_NO_PAD")) std::thread(pad_main).detach();
+    else if (!std::getenv("SWBF3_NO_PAD") && !std::getenv("SWBF3_SCRIPT_FILE")) std::thread(pad_main).detach();
     if (std::getenv("SWBF3_GPWATCH")) {
         std::thread(gp_watch).detach();
         o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {
