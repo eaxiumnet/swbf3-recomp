@@ -45,7 +45,6 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 #include <vector>
 
 std::string gx_shader_key(const uint32_t* bp, const uint32_t* xf, uint8_t vflags);
-void gx_shader_gen(const uint32_t* bp, const uint32_t* xf, uint8_t vflags, std::string& vs, std::string& fs);
 
 namespace {
 
@@ -281,6 +280,80 @@ std::string cache_path(uint64_t h) {
     char name[40];
     std::snprintf(name, sizeof name, "/%016llx.vk.spv", (unsigned long long)h);
     return opt.shader_cache + name;
+}
+
+// ---- the shader list's warm-up (docs/renderer_plan.md; GL does the same) -------------------------
+// At start, each listed program the cache lacks is turned into SPIR-V and cached, a few per
+// poll with a time budget, so the first run with a list does not compile them mid-match.
+std::deque<std::string> warm_lines;
+std::unordered_map<uint64_t, bool> warm_seen;
+int warm_total = 0, warm_done = 0;
+std::chrono::steady_clock::time_point warm_t0;
+
+void warm_read(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return;
+    std::string text;
+    char buf[65536];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+    std::fclose(f);
+    size_t lines = 0, bad = 0, queued = 0;
+    for (size_t at = 0; at < text.size();) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        std::string line = text.substr(at, end - at);
+        at = end + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        ++lines;
+        std::string vs, fs;
+        if (!gx_list_source(line, vs, fs)) { ++bad; continue; }
+        std::string source = vs + '\0' + fs;
+        uint64_t hash = source_hash(std::string(VK_REWRITE) + source);
+        if (!warm_seen.emplace(hash, true).second) continue;
+        if (std::filesystem::exists(cache_path(hash))) continue;
+        warm_lines.push_back(line);
+        ++queued;
+    }
+    rt_log("video: shader list %s: %zu programs, %zu to compile%s", path.c_str(), lines, queued,
+           bad ? (", " + std::to_string(bad) + " lines not understood").c_str() : "");
+}
+
+void warm_start() {
+    if (opt.shader_cache.empty()) return;
+    for (const std::string& path : opt.shader_lists) warm_read(path);
+    if (!opt.shader_list.empty()) warm_read(opt.shader_list);
+    warm_total = (int)warm_lines.size();
+    warm_t0 = std::chrono::steady_clock::now();
+}
+
+void warm_poll() {
+    if (warm_lines.empty()) return;
+    auto t0 = std::chrono::steady_clock::now();
+    while (!warm_lines.empty() && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2)) {
+        std::string line = std::move(warm_lines.front());
+        warm_lines.pop_front();
+        std::string vs, fs;
+        if (!gx_list_source(line, vs, fs)) continue;
+        uint64_t hash = source_hash(std::string(VK_REWRITE) + (obj_mv ? "+mv" : "") + vs + '\0' + fs);
+        std::vector<uint32_t> vspv, fspv;
+        vk_vs(vs);
+        vk_fs(fs);
+        if (!glsl_to_spirv(EShLangVertex, vs, vspv) || !glsl_to_spirv(EShLangFragment, fs, fspv)) continue;
+        std::error_code ec;
+        std::filesystem::create_directories(opt.shader_cache, ec);
+        if (FILE* f = std::fopen(cache_path(hash).c_str(), "wb")) {
+            uint32_t n[3] = {(uint32_t)vspv.size(), (uint32_t)fspv.size(), 0};
+            std::fwrite(n, 4, 2, f);
+            std::fwrite(vspv.data(), 4, vspv.size(), f);
+            std::fwrite(fspv.data(), 4, fspv.size(), f);
+            std::fclose(f);
+        }
+        ++warm_done;
+    }
+    if (warm_lines.empty())
+        rt_log("video: shader list: %d of %d programs compiled in the background in %.1f s", warm_done, warm_total,
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
 }
 
 Prog* program_for_key(uint8_t vflags);
@@ -1998,7 +2071,9 @@ struct VkBackend final : RenderBackend {
         S = scale;
         create_device();
         setup();
+        warm_start();
     }
+    void poll() override { warm_poll(); }
     void exec(const std::vector<uint8_t>& r) override { ::exec(r); }
     void efb_read(std::vector<uint32_t>& argb, std::vector<uint32_t>& z) override { efb_readback(argb, z); }
     void copy_read(uint32_t addr, int w, int h, std::vector<uint8_t>& rgba) override { copy_readback(addr, w, h, rgba); }

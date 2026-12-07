@@ -5,7 +5,9 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 struct PSUniforms {                                // gxshader.cpp's uniform block PS (std140)
     int32_t reg[4][4], konst[4][4], alpha[4];
@@ -18,6 +20,37 @@ struct PSUniforms {                                // gxshader.cpp's uniform blo
 inline int32_t s11(uint32_t v) { return (int32_t)((v & 0x7FF) << 21) >> 21; }
 inline int32_t s10(uint32_t v) { return (int32_t)((v & 0x3FF) << 22) >> 22; }
 inline float xff(const uint32_t* xf, uint32_t a) { float f; std::memcpy(&f, &xf[a], 4); return f; }
+
+void gx_shader_gen(const uint32_t* bp, const uint32_t* xf, uint8_t vflags, std::string& vs, std::string& fs);
+
+// A shader-list line ("b00=... x1009=... v=...") to its shader code, on registers
+// that are zero but for the line's own (the warm-up both backends read the list for).
+inline bool gx_list_source(const std::string& line, std::string& vs, std::string& fs) {
+    static uint32_t lbp[0x100], lxf[0x1058];
+    std::memset(lbp, 0, sizeof lbp);
+    std::memset(lxf, 0, sizeof lxf);
+    uint8_t vflags = 0;
+    const char* p = line.c_str();
+    int n = 0;
+    while (*p) {
+        while (*p == ' ') ++p;
+        if (!*p) break;
+        char space = *p++;
+        unsigned addr = 0, value = 0;
+        int used = 0;
+        if (space == 'v' ? std::sscanf(p, "=%x%n", &value, &used) != 1
+                         : std::sscanf(p, "%x=%x%n", &addr, &value, &used) != 2) return false;
+        p += used;
+        if (space == 'b' && addr < 0x100) lbp[addr] = value;
+        else if (space == 'x' && addr >= 0x1000 && addr < 0x1058) lxf[addr] = value;
+        else if (space == 'v') vflags = (uint8_t)value;
+        else return false;
+        ++n;
+    }
+    if (!n) return false;
+    gx_shader_gen(lbp, lxf, vflags, vs, fs);
+    return true;
+}
 
 inline uint32_t used_maps(const uint32_t* bp) {
     uint32_t gen = bp[0x00], used = 0;

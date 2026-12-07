@@ -34,7 +34,6 @@ WIIKIT_GL_FUNCS(WIIKIT_GL_DEFINE)
 #undef WIIKIT_GL_DEFINE
 
 std::string gx_shader_key(const uint32_t* bp, const uint32_t* xf, uint8_t vflags);
-void gx_shader_gen(const uint32_t* bp, const uint32_t* xf, uint8_t vflags, std::string& vs, std::string& fs);
 
 namespace {
 
@@ -340,33 +339,6 @@ std::string list_line(const GxShaderReg* r, int n) {
     return line;
 }
 
-// the code a list line gives, on registers that are zero but for its own
-bool list_source(const std::string& line, std::string& vs, std::string& fs) {
-    static uint32_t lbp[0x100], lxf[0x1058];
-    std::memset(lbp, 0, sizeof lbp);
-    std::memset(lxf, 0, sizeof lxf);
-    uint8_t vflags = 0;
-    const char* p = line.c_str();
-    int n = 0;
-    while (*p) {
-        while (*p == ' ') ++p;
-        if (!*p) break;
-        char space = *p++;
-        unsigned addr = 0, value = 0;
-        int used = 0;
-        if (space == 'v' ? std::sscanf(p, "=%x%n", &value, &used) != 1
-                         : std::sscanf(p, "%x=%x%n", &addr, &value, &used) != 2) return false;
-        p += used;
-        if (space == 'b' && addr < 0x100) lbp[addr] = value;
-        else if (space == 'x' && addr >= 0x1000 && addr < 0x1058) lxf[addr] = value;
-        else if (space == 'v') vflags = (uint8_t)value;
-        else return false;
-        ++n;
-    }
-    if (!n) return false;
-    gx_shader_gen(lbp, lxf, vflags, vs, fs);
-    return true;
-}
 
 // a program the game uses for the first time in this run, into the list
 void list_add(uint8_t vflags, const std::string& source, uint64_t hash) {
@@ -374,7 +346,7 @@ void list_add(uint8_t vflags, const std::string& source, uint64_t hash) {
     GxShaderReg r[GX_SHADER_REGS_MAX];
     std::string line = list_line(r, gx_shader_regs(bp, xf, vflags, r)), vs, fs;
     // the line must give this code back, or it is no use
-    if (!list_source(line, vs, fs) || vs + '\0' + fs != source) {
+    if (!gx_list_source(line, vs, fs) || vs + '\0' + fs != source) {
         static bool told = false;
         if (!told) { told = true; rt_log("video: shader list: a program its registers do not give back (not listed)"); }
         return;
@@ -402,7 +374,7 @@ void warm_read(const std::string& path) {
         if (line.empty() || line[0] == '#') continue;
         ++lines;
         Warm w;
-        if (!list_source(line, w.vs, w.fs)) { ++bad; continue; }
+        if (!gx_list_source(line, w.vs, w.fs)) { ++bad; continue; }
         std::string source = w.vs + '\0' + w.fs;
         w.hash = source_hash(source);
         if (!listed.insert(w.hash).second) continue;              // in a list already
