@@ -13,9 +13,10 @@ get() {  # dir url commit
 get nvrhi https://github.com/NVIDIA-RTX/NVRHI 648f745142a929a1a61c91799a3be1f6969bbcf8
 get glslang https://github.com/KhronosGroup/glslang eadc336415f50a628aba3a902f4aaf597931925c
 get Vulkan-Headers https://github.com/KhronosGroup/Vulkan-Headers v1.4.352
-# our NVRHI changes: the sampler LOD range and Vulkan logic ops (GX uses both)
+# our NVRHI changes: the sampler LOD range and Vulkan logic ops (GX uses both), a pipeline cache that
+# starts from a file; an older version of the patch is undone first
 P=$(cd "$(dirname "$0")/.." && pwd)/patches/nvrhi-swbf3.patch
-git -C "$DEPS/nvrhi" apply --reverse --check "$P" 2>/dev/null || git -C "$DEPS/nvrhi" apply "$P"
+git -C "$DEPS/nvrhi" apply --reverse --check "$P" 2>/dev/null || { git -C "$DEPS/nvrhi" checkout -q -- . && git -C "$DEPS/nvrhi" apply "$P"; }
 # AMD FidelityFX SDK 2.4.0 (FSR 2/3/4 upscalers, R3): only the ffx API headers (MIT) and the two signed
 # Vulkan DLLs, which AMD's licence lets us redistribute in binary form (Kits/FidelityFX/docs/license.md).
 # Sparse, without the samples (the full tree is about 1 GB)

@@ -104,7 +104,10 @@ if ($Rebuild -or -not (Test-Path $Exe)) {
     $np = Join-Path $Repo 'patches\nvrhi-swbf3.patch'
     $nv = Join-Path $Deps 'nvrhi'
     cmd /c "git -C `"$nv`" apply --reverse --check `"$np`" 2>nul"
-    if ($LASTEXITCODE) { cmd /c "git -C `"$nv`" apply `"$np`" 2>nul"; if ($LASTEXITCODE) { Fail 'patches\nvrhi-swbf3.patch does not apply' } }
+    if ($LASTEXITCODE) {                                   # not applied, or an older version: from the pinned files
+        cmd /c "git -C `"$nv`" checkout -q -- . 2>nul"
+        cmd /c "git -C `"$nv`" apply `"$np`" 2>nul"; if ($LASTEXITCODE) { Fail 'patches\nvrhi-swbf3.patch does not apply' }
+    }
 
     $sym = Join-Path $Deps 'guest_symbols_r2.91120a.tsv'
     Get-Pinned 'https://raw.githubusercontent.com/eaxiumnet/swbf3-revival/6992099770589cf7f6e97a0083abcb924b1c20d9/dumps/symbols/guest_symbols_r2.91120a.tsv' `
