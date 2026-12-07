@@ -740,6 +740,8 @@ void video_run(const char* title) {
     int w0 = opt.window_w ? opt.window_w : (opt.widescreen ? 1280 : 960), h0 = opt.window_h ? opt.window_h : 720;
     SDL_WindowFlags wflags = be->window_flags() | SDL_WINDOW_RESIZABLE;
     if (opt.fullscreen) wflags |= SDL_WINDOW_FULLSCREEN;
+    // WIIKIT_HIDDEN=1: a window never shown (unattended runs: frames still render, --dump still writes them)
+    if (std::getenv("WIIKIT_HIDDEN")) wflags |= SDL_WINDOW_HIDDEN;
     win = SDL_CreateWindow(title, w0, h0, wflags);
     if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
     wake = SDL_CreateSemaphore(0);

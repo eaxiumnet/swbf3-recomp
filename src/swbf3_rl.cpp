@@ -43,7 +43,7 @@ void rl_frame(PPCContext& c);          // swbf3_layer.cpp's PollControllers over
 void rl_install();
 
 namespace {
-constexpr uint32_t kRlVersion = 1;
+constexpr uint32_t kRlVersion = 2;
 constexpr int kMaxSoldiers = 64, kMaxCps = 32, kMaxAgents = 8;
 
 // ---- shared block (mirror in tools/swbf3gym/bridge.py) -------------------------------------
@@ -56,6 +56,7 @@ struct RlSoldier {
     float hp, hp_max;
     uint32_t hflags;                   // health component flags (+0x40)
     uint32_t ai_state;                 // AI state object that last set a label for this soldier, 0 none
+    uint32_t target;                   // bots: the prop their shoot action aims at (0 none)
     char label[32];
 };
 struct RlCp {
@@ -71,6 +72,23 @@ struct RlAction {
     uint32_t wii_buttons;              // raw Remote buttons for menus / spawn screen (A = 0x0800)
     uint32_t pad[3];
 };
+// State setting (the RLGym state mutator's way in): the agent fills op/v and bumps seq; at the next step the game
+// runs it on the game thread before the step's frames, then sets done = seq and result (1 done, 0 not possible).
+struct RlCmd {
+    uint32_t seq, done, op;            // op: kCmd*
+    int32_t slot;                      // -2 the local player (only that for now)
+    float v[4];                        // teleport: x y z; health: fraction
+    uint32_t result, pad[3];
+};
+// Bot control (phase 2 prototype, at the AI's own layer): for a bot prop, the agent's move target replaces the
+// point the AI motor steers to (s_ai_motor_trace, 8007C514), and its aim point / fire flag replace the shoot
+// action's (shootactionclass::vf16, 8024B868) while that action runs. The game counts the frames it applied them.
+struct RlBot {
+    uint32_t prop;                     // a CBFNPCProp from the census; 0 = this entry is off
+    uint32_t flags;                    // kBot*: 1 move, 2 aim, 4 fire
+    float move_to[3], aim_at[3];
+    uint32_t moved, shot;              // game: frames the move / shoot override was applied
+};
 struct RlShared {
     uint32_t magic, version, size;
     uint32_t frame;                    // game frames seen
@@ -85,8 +103,12 @@ struct RlShared {
     RlAction act[kMaxAgents];
     RlSoldier sol[kMaxSoldiers];
     RlCp cp[kMaxCps];
+    RlCmd cmd;
+    RlBot bot[kMaxAgents];
 };
 #pragma pack(pop)
+enum : uint32_t { kBotMove = 1, kBotAim = 2, kBotFire = 4 };
+enum : uint32_t { kCmdTeleport = 1, kCmdHealth = 2, kCmdKill = 3 };
 enum : uint32_t { kBFire = 1, kBAltFire = 2, kBJump = 4, kBCrouch = 8, kBSprint = 16, kBMelee = 32, kBUse = 64,
                   kBZoom = 128, kBReload = 256 };
 
@@ -110,6 +132,17 @@ uint32_t gcall(PPCContext& c, uint32_t fn, uint32_t a0, uint32_t a1 = 0) {
     ppc_call_indirect(x, fn);
     return x.r[3];
 }
+// the same with f1 (a float argument)
+uint32_t gcallf(PPCContext& c, uint32_t fn, uint32_t a0, double f1) {
+    PPCContext x = c;
+    x.r[1] = (c.r[1] - 0x200) & ~0xFu;
+    x.r[3] = a0;
+    x.f[1] = f1;
+    x.msr &= ~0x8000u;
+    x.lr = 0;
+    ppc_call_indirect(x, fn);
+    return x.r[3];
+}
 bool guest_ptr(uint32_t a) { return a >= 0x80000000u && a < 0x81800000u || (a >= 0x90000000u && a < 0x94000000u); }
 float ldf(uint32_t a) { uint32_t u = ld32(a); float f; std::memcpy(&f, &u, 4); return f; }
 std::string gstr(uint32_t a, size_t max = 64) {
@@ -123,7 +156,7 @@ std::string gstr(uint32_t a, size_t max = 64) {
 // origin/fixes' bot probe overrides the same address; merge both into one override if the branches meet.
 struct AiState { uint32_t state, c, t; double seen; };
 std::unordered_map<uint32_t, AiState> g_ai;          // by state object
-PPCFunc o_setlabel, o_getfloat, o_button, o_onfoot, o_kill, o_spawn, o_fspawn, o_cp, o_getbool, o_tick, o_client;
+PPCFunc o_motor, o_shoot, o_getfloat, o_button, o_onfoot, o_kill, o_spawn, o_fspawn, o_cp, o_getbool, o_tick, o_client;
 
 // ---- agents -----------------------------------------------------------------------------------
 struct Agent { uint32_t mapper = 0, prop = 0; RlAction a{}; bool on = false; };
@@ -139,7 +172,6 @@ int name_kind(uint32_t p) {
     std::string n = gstr(p);
     static const struct { const char* n; int k; } tab[] = {
         {"moveFB", kMoveFB}, {"moveLR", kMoveLR}, {"lookLR", kLookLR}, {"lookUD", kLookUD},
-        {"aimReticuleX", kLookLR}, {"aimReticuleY", kLookUD},   // the pointer: at an edge the view turns
         {"weaponFire", kBtnBase + 0}, {"fire", kBtnBase + 0}, {"secondaryFire", kBtnBase + 1},
         {"jump", kBtnBase + 2}, {"crouch", kBtnBase + 3}, {"playerSprint", kBtnBase + 4},
         {"fireMeleeWeapon", kBtnBase + 5}, {"melee", kBtnBase + 5}, {"use", kBtnBase + 6},
@@ -164,8 +196,17 @@ std::unordered_map<uint32_t, uint32_t> g_cps;         // CP prop -> last frame s
 std::unordered_map<uint32_t, uint32_t> g_ticked;      // soldier prop (CBFPlayerProp::Tick) -> last frame seen ticking
 std::unordered_map<uint32_t, uint32_t> g_clients;     // soldier body (bf_client_prop tick) -> last frame seen ticking
 
+uint32_t g_local_prop = 0;
+std::unordered_map<uint32_t, uint32_t> g_bot_target;     // bot prop -> the prop its shoot action last aimed at
+// the 'hlth' component (sub_80013C24 = component lookup on prop+0x84); 0 while the prop has no component list
+// (a body being torn down after a death)
+uint32_t health_of(PPCContext& c, uint32_t prop) {
+    return guest_ptr(prop) && guest_ptr(ld32(prop + 0x84)) ? gcall(c, 0x80013C24, prop) : 0;
+}
+
 void census(PPCContext& c, RlShared& s) {
     uint32_t mgr = ld32(0x8076A030);
+    g_local_prop = 0;
     s.n_soldiers = 0;
     s.local_slot = 0xFFFFFFFFu;
     if (!guest_ptr(mgr) || !ld8(mgr + 0x270)) { g_ticked.clear(); g_clients.clear(); return; }
@@ -189,7 +230,7 @@ void census(PPCContext& c, RlShared& s) {
             uint32_t pers = guest_ptr(e) ? ld32(e + 0x70) : 0;
             o.mapper = guest_ptr(pers) ? ld32(pers + 0x4EC) : 0;
         }
-        uint32_t hc = gcall(c, 0x80013C24, prop);
+        uint32_t hc = health_of(c, prop);
         if (guest_ptr(hc)) {
             o.hp = ldf(hc + 0x80);
             o.hp_max = ldf(hc + 0x8C);
@@ -202,7 +243,7 @@ void census(PPCContext& c, RlShared& s) {
         }
         // the local player: the prop with an input mapper (CPlayerMgr::IsPropALocalPlayer, 80299EA0, says no
         // for it on this build: its argument is not the prop)
-        if (o.mapper && s.local_slot == 0xFFFFFFFFu) { o.flags |= 2; s.local_slot = o.slot; }
+        if (o.mapper && s.local_slot == 0xFFFFFFFFu) { o.flags |= 2; s.local_slot = o.slot; g_local_prop = prop; }
         for (int k = 0; k < 3; ++k) o.pos[k] = ldf(prop + kPos + 4 * k);
         uint32_t xf = ld32(prop + kXfOff);                // facing: a row of the matrix at *(prop+0x108)+kXfFwd
         // that row points to the soldier's left on the ground plane (measured: moveFB=+1 goes along (-z, x) of
@@ -225,37 +266,52 @@ void census(PPCContext& c, RlShared& s) {
         for (int a = 0; a < kMaxAgents; ++a)
             if (g_agent[a].on && g_agent[a].prop == prop) o.flags |= 8;
     }
-    // Bots: the AI states that set a label (8000772C) lead to them: state+0xB4 = C (their human AI state
-    // machine component, CBFAIHumanStateMachineComponent), C+4 = T (the body), T+0xF0 its position (the bot
-    // probe's chain, docs/fixes.md #5). No health or team yet; positions that are not sane are flagged invalid
-    // (a pilot, a turret gunner, a body being freed).
-    {
-        std::unordered_map<uint32_t, const AiState*> bodies;
-        for (auto& [k, a] : g_ai)
-            if (guest_ptr(a.t) && !bodies.count(a.t)) bodies[a.t] = &a;
-        for (auto& [t, a] : bodies) {
-            if (m >= (uint32_t)kMaxSoldiers) break;
+    // Bots: the prop team manager (*(8076A090)) lists every prop with a team (CGameProp+0x10, set through
+    // 800A3690 = script_BFPropSetTeamNum's): team t's props at +0x14 + 0x18 t (count +0x1C, data +0x20). The
+    // soldiers are the CBFNPCProps (vtable +8 = bf_npc_prop::dt, 80042ABC); a prop's transform is *(prop+0x50):
+    // position row +0x50, forward row +0x40 (moveactionclass dots its heading with that row). A pilot's body
+    // rides in its ship (flag 64 when a ship prop shares its position is not computed: y says it).
+    uint32_t tm = ld32(0x8076A090);
+    std::unordered_map<uint32_t, const AiState*> by_t;
+    for (auto& [k, a] : g_ai) if (guest_ptr(a.t)) by_t[a.t] = &a;
+    for (uint32_t t = 0; guest_ptr(tm) && t < 4; ++t) {
+        uint32_t n = ld32(tm + t * 0x18 + 0x1C), arr = ld32(tm + t * 0x18 + 0x20);
+        for (uint32_t i = 0; i < n && guest_ptr(arr) && m < (uint32_t)kMaxSoldiers; ++i) {
+            uint32_t p = ld32(arr + 4 * i), vt = guest_ptr(p) ? ld32(p + 0xC) : 0;
+            if (p == g_local_prop) { for (uint32_t k = 0; k < m; ++k) if (s.sol[k].prop == p) s.sol[k].team = (int32_t)t; continue; }
+            if (!guest_ptr(vt) || ld32(vt + 8) != 0x80042ABCu) continue;      // CBFNPCProp only
+            uint32_t xf = ld32(p + 0x50);
+            if (!guest_ptr(xf)) continue;
             RlSoldier& o = s.sol[m++];
             std::memset(&o, 0, sizeof o);
-            o.prop = t;
+            o.prop = p;
             o.slot = 0xFFFFFFFFu;
-            o.team = -1;
-            o.ai_state = a->state;
-            o.flags = 4;
-            for (int k = 0; k < 3; ++k) o.pos[k] = ldf(t + 0xF0 + 4 * k);
-            bool sane = std::isfinite(o.pos[0]) && std::isfinite(o.pos[1]) && std::isfinite(o.pos[2]) &&
-                        std::fabs(o.pos[0]) < 5000 && std::fabs(o.pos[1]) < 5000 && std::fabs(o.pos[2]) < 5000 &&
-                        (o.pos[0] != 0 || o.pos[2] != 0);
-            if (sane) o.flags |= 16 | 1;
-            auto& tr = g_track[t];
-            if (sane && tr.frame && s.frame > tr.frame) {
+            o.team = (int32_t)ld32(p + 0x10);
+            o.flags = 4 | 16;
+            for (int k = 0; k < 3; ++k) { o.pos[k] = ldf(xf + 0x50 + 4 * k); o.fwd[k] = ldf(xf + 0x40 + 4 * k); }
+            uint32_t hc = health_of(c, p);
+            if (guest_ptr(hc)) {
+                o.hp = ldf(hc + 0x80);
+                o.hp_max = ldf(hc + 0x8C);
+                o.hflags = ld32(hc + 0x40);
+                if (!(o.hflags & 0x200) && o.hp > 0) o.flags |= 1;
+            }
+            auto& tr = g_track[p];
+            if (tr.frame && s.frame > tr.frame) {
                 float dt = (float)(s.frame - tr.frame) / 60.0f;
                 for (int k = 0; k < 3; ++k) o.vel[k] = (o.pos[k] - tr.pos[k]) / dt;
-                if (std::hypot(o.vel[0], o.vel[2]) > 40) std::memset(o.vel, 0, sizeof o.vel);   // a respawn, not a run
+                if (std::hypot(o.vel[0], o.vel[2]) > 60) std::memset(o.vel, 0, sizeof o.vel);   // a respawn, not a run
             }
             std::memcpy(tr.pos, o.pos, sizeof tr.pos);
             tr.frame = s.frame;
-            std::snprintf(o.label, sizeof o.label, "%s", gstr(a->state + 0x74, 31).c_str());
+            auto it = by_t.find(p);
+            if (it != by_t.end()) {
+                o.ai_state = it->second->state;
+                std::snprintf(o.label, sizeof o.label, "%s", gstr(it->second->state + 0x74, 31).c_str());
+            }
+            for (int a = 0; a < kMaxAgents; ++a)
+                if (g_agent[a].on && g_agent[a].prop == p) o.flags |= 8;
+            if (g_bot_target.count(p)) o.target = g_bot_target[p];
         }
     }
     s.n_soldiers = m;
@@ -266,10 +322,10 @@ void census(PPCContext& c, RlShared& s) {
         RlCp& o = s.cp[k++];
         std::memset(&o, 0, sizeof o);
         o.prop = it->first;
-        o.team = -1;
-        uint32_t xf = ld32(it->first + kXfOff);
+        o.team = (int32_t)ld32(it->first + 0x344);       // script_CommandPostTeam reads it there (-1 neutral)
+        uint32_t xf = ld32(it->first + 0x50);             // the generic prop transform: position row +0x50
         if (guest_ptr(xf)) {
-            for (int j = 0; j < 3; ++j) o.pos[j] = ldf(xf + kXfPos + 4 * j);
+            for (int j = 0; j < 3; ++j) o.pos[j] = ldf(xf + 0x50 + 4 * j);
             if (std::isfinite(o.pos[0])) o.flags |= 1;
         }
         ++it;
@@ -333,9 +389,35 @@ void discover_graph(const RlShared& s) {
     }
 }
 
+// SWBF3_RL_LOG: the prop team manager's lists (*(8076A090): team t's props at +0x14 + 0x18 t, count +0x1C, data
+// +0x20; CGameProp team at +0x10, script_BFPropSetTeamNum), with each prop's class, position (*(prop+0x50)+0x50, the
+// teleport's transform) and health, 10 s and 40 s into the match
+void discover_teams(PPCContext& c, const RlShared& s) {
+    static int done = 0;
+    static uint32_t first = 0;
+    if (!g_log || done >= 2 || s.n_soldiers < 1) return;
+    if (!first) first = s.frame;
+    if (s.frame - first < (uint32_t)(done ? 2400 : 600)) return;
+    ++done;
+    uint32_t tm = ld32(0x8076A090);
+    if (!guest_ptr(tm)) { rt_log("rl: teams: no prop team manager"); return; }
+    for (uint32_t t = 0; t < 4; ++t) {
+        uint32_t n = ld32(tm + t * 0x18 + 0x1C), arr = ld32(tm + t * 0x18 + 0x20);
+        rt_log("rl: team %u: %u props (count %u)", t, n, ld32(tm + 0x84 + 4 * t));
+        for (uint32_t i = 0; i < n && i < 64 && guest_ptr(arr); ++i) {
+            uint32_t p = ld32(arr + 4 * i), xf = guest_ptr(p) ? ld32(p + 0x50) : 0, hc = health_of(c, p);
+            rt_log("rl:   %08X team %d %s pos %.1f %.1f %.1f | 1B0 %.1f %.1f %.1f | hp %.2f/%.2f%s", p, (int32_t)ld32(p + 0x10), cls(p).c_str(),
+                   guest_ptr(xf) ? ldf(xf + 0x50) : 0.f, guest_ptr(xf) ? ldf(xf + 0x54) : 0.f, guest_ptr(xf) ? ldf(xf + 0x58) : 0.f,
+                   ldf(p + 0x1B0), ldf(p + 0x1B4), ldf(p + 0x1B8), guest_ptr(hc) ? ldf(hc + 0x80) : -1.f, guest_ptr(hc) ? ldf(hc + 0x8C) : -1.f,
+                   p == g_local_prop ? " LOCAL" : "");
+        }
+    }
+}
+
 void discover(PPCContext& c, RlShared& s) {
     discover_clients(s);
     discover_graph(s);
+    discover_teams(c, s);
     static int done = 0;
     if (!g_log || done >= 3 || s.n_soldiers < 4) return;
     static uint32_t first_frame = s.frame;
@@ -450,8 +532,19 @@ void apply_agents(RlShared& s) {
                 s.sol[i].flags |= 8;
             }
     }
+    // The Wii aims with the pointer: the reticle follows it, and near a screen edge the view turns
+    // (screenMappedAiming). An agent's look_lr/look_ud is the pointer's position (-1..1, y down), injected as
+    // wiiboot's pointer, so the game reads it as a Remote's (aimReticuleX/Y and the turn).
+    bool aim = false; float px = -0.95f, py = -0.95f;
+    for (int a = 0; a < kMaxAgents; ++a)
+        if (g_agent[a].on && g_agent[a].a.slot == -2) { aim = true; px = g_agent[a].a.look_lr; py = g_agent[a].a.look_ud; }
     static uint32_t last_wii = 0;
-    if (wii != last_wii) { video_inject(wii, wii != 0, -0.95f, -0.95f); last_wii = wii; }
+    static bool last_aim = false;
+    static float last_x = 0, last_y = 0;
+    if (wii != last_wii || aim != last_aim || (aim && (px != last_x || py != last_y))) {
+        video_inject(wii, aim || wii != 0, std::fmax(-1.f, std::fmin(1.f, px)), std::fmax(-1.f, std::fmin(1.f, py)));
+        last_wii = wii; last_aim = aim; last_x = px; last_y = py;
+    }
 }
 
 // ---- frame-cost probes (SWBF3_RL_PROF=1) ------------------------------------------------------
@@ -509,6 +602,46 @@ void open_shared() {
 }
 }  // namespace
 
+namespace {
+// State setting, from the game's own script commands (decompile of main.dol):
+//   script_propTeleportToPos (80339850): sub_80030608(*(prop+0x50), &pos); prop+0x60 |= 8; prop's vf at +0x7C
+//   CHealthComponentBF::SetHealthFraction (8007B544): (health component r3, fraction f1)
+//   CHealthComponent::Kill (8007E910): (health component, killer, 0)
+uint32_t run_cmd(PPCContext& c, const RlCmd& k) {
+    uint32_t prop = k.slot == -2 ? g_local_prop : 0;
+    if (!guest_ptr(prop)) return 0;
+    switch (k.op) {
+    case kCmdTeleport: {
+        uint32_t xf = ld32(prop + 0x50), vt = ld32(prop + 0xC);
+        if (!guest_ptr(xf) || !guest_ptr(vt)) return 0;
+        uint32_t v = (c.r[1] - 0x100) & ~0xFu;          // scratch between the caller's frame and the callee's
+        for (int i = 0; i < 3; ++i) { uint32_t u; std::memcpy(&u, &k.v[i], 4); st32(v + 4 * i, u); }
+        st32(v + 12, 0x3F800000u);
+        gcall(c, 0x80030608, xf, v);
+        st32(prop + 0x60, ld32(prop + 0x60) | 8);
+        gcall(c, ld32(vt + 0x7C), prop);
+        g_track.erase(prop);                               // no velocity across the jump
+        return 1;
+    }
+    case kCmdHealth: {
+        uint32_t hc = health_of(c, prop);
+        if (!guest_ptr(hc)) return 0;
+        gcallf(c, 0x8007B544, hc, k.v[0]);
+        return 1;
+    }
+    case kCmdKill: {
+        uint32_t hc = health_of(c, prop);
+        if (!guest_ptr(hc)) return 0;
+        PPCContext x = c;
+        x.r[1] = (c.r[1] - 0x200) & ~0xFu; x.r[3] = hc; x.r[4] = 0; x.r[5] = 0; x.msr &= ~0x8000u; x.lr = 0;
+        ppc_call_indirect(x, 0x8007E910);
+        return 1;
+    }
+    }
+    return 0;
+}
+}  // namespace
+
 void rl_frame(PPCContext& c) {
     if (!g_sh) return;
     RlShared& s = *g_sh;
@@ -553,9 +686,22 @@ void rl_frame(PPCContext& c) {
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         os_clock_pause(false);
+        if (s.cmd.seq != s.cmd.done) {
+            s.cmd.result = run_cmd(c, s.cmd);
+            if (g_log) rt_log("rl: command %u op %u -> %u", s.cmd.seq, s.cmd.op, s.cmd.result);
+            s.cmd.done = s.cmd.seq;
+        }
     }
     apply_agents(s);
     scan(s);
+}
+
+// AI state SetLabel (8000772C; r3 = the state, label at +0x74 after the call), called after it by the one
+// shared override in swbf3_layer.cpp. The bot probe's chain: state+0xB4 = C, C+4 = T, T+0xF0 = a position.
+void rl_ai_label(uint32_t st) {
+    if (!g_sh || !guest_ptr(st)) return;
+    uint32_t cc = ld32(st + 0xB4);
+    g_ai[st] = {st, cc, guest_ptr(cc) ? ld32(cc + 4) : 0, os_guest_seconds()};
 }
 
 void rl_install() {
@@ -563,14 +709,44 @@ void rl_install() {
     if (std::getenv("SWBF3_RL_PROF")) { g_prof_on = true; prof_install(std::make_integer_sequence<int, 9>()); }
     if (!g_sh) return;                         // neither SWBF3_RL nor SWBF3_RL_LOG: the game as it is
     if (os_fast()) g_sh->fast = 1;            // WIIKIT_FAST=1 from the start
-    // AI state SetLabel (r3 = the state; label at +0x74 after the call). The bot probe's chain:
-    // state+0xB4 = C, C+4 = T, T+0xF0 = a position.
-    o_setlabel = rt_override(0x8000772C, "AI state SetLabel (RL: AI labels)", [](PPCContext& c) {
-        uint32_t st = c.r[3];
-        o_setlabel(c);
-        if (guest_ptr(st)) {
-            uint32_t cc = ld32(st + 0xB4);
-            g_ai[st] = {st, cc, guest_ptr(cc) ? ld32(cc + 4) : 0, os_guest_seconds()};
+    // Bot control, and each bot's target (docs/rlgym.md "Bot control")
+    o_motor = rt_override(0x8007C514, "s_ai_motor_trace (RL bot control: move target)", [](PPCContext& c) {
+        RlBot* b = nullptr;
+        if (g_sh && guest_ptr(c.r[3])) {
+            uint32_t owner = ld32(c.r[3] + 0x10);
+            for (auto& x : g_sh->bot) if (x.prop && x.prop == owner && (x.flags & kBotMove)) b = &x;
+        }
+        if (!b) { o_motor(c); return; }
+        // the target point (r4) on a frame of our own: back chain at +0, the vector at +0x10 (the callee saves
+        // its LR at +4 of this frame and builds its own below it)
+        uint32_t r1 = c.r[1], f = (r1 - 0x40) & ~0xFu;
+        st32(f, r1);
+        for (int k = 0; k < 3; ++k) { uint32_t u; std::memcpy(&u, &b->move_to[k], 4); st32(f + 0x10 + 4 * k, u); }
+        st32(f + 0x1C, 0x3F800000u);
+        c.r[1] = f;
+        c.r[4] = f + 0x10;
+        o_motor(c);
+        c.r[1] = r1;
+        ++b->moved;
+    });
+    o_shoot = rt_override(0x8024B868, "shootactionclass::vf16 (RL: bot targets, aim and fire)", [](PPCContext& c) {
+        uint32_t act = c.r[3];
+        o_shoot(c);
+        if (!g_sh || !guest_ptr(act)) return;
+        uint32_t owner = ld32(act + 0x10), comp = ld32(act + 0x24);
+        // mode 0: the targetting component's target (sub_80008624(action+0x28)), as the action itself asks
+        if (guest_ptr(comp) && guest_ptr(ld32(act + 0x28)) && ld32(act + 0x2C) && ld32(act + 0x3C) == 0) {
+            uint32_t t = gcall(c, 0x80008624, ld32(act + 0x28));
+            g_bot_target[owner] = guest_ptr(t) ? t : 0;
+        }
+        for (auto& b : g_sh->bot) {
+            if (!b.prop || b.prop != owner || !(b.flags & (kBotAim | kBotFire)) || !guest_ptr(comp)) continue;
+            uint32_t wc = ld32(comp + 0x240), w = guest_ptr(wc) ? gcall(c, 0x80009D8C, wc) : 0;   // the AI's weapon input
+            if (!guest_ptr(w)) continue;
+            st8(w + 0x21, (b.flags & kBotFire) ? 1 : 0);                 // fire, as the action sets it
+            if (b.flags & kBotAim)
+                for (int k = 0; k < 3; ++k) { uint32_t u; std::memcpy(&u, &b.aim_at[k], 4); st32(w + 0x5C + 4 * k, u); }
+            ++b.shot;
         }
     });
     // CPlayerInputMapper::GetFloat(mapper, name) -> f1

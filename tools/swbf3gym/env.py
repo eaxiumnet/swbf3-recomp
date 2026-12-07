@@ -65,7 +65,8 @@ class Swbf3Env(gym.Env):
         self.br.configure(lockstep=False, frame_skip=self.frame_skip, fast=False)   # menus at real time
         # fast clock rate: guest seconds per host second of computing (os.cpp). Below 1 a step stays one field
         # on a loaded host, but measured slower overall (docs/rlgym.md): 1 by default
-        env = {'SWBF3_RL': self.name, 'WIIKIT_FAST_SCALE': str(self.fast_scale), **self.extra_env}
+        # WIIKIT_NULL_GP: the GP walks the command stream only for what the game waits on (docs/rlgym.md)
+        env = {'SWBF3_RL': self.name, 'WIIKIT_FAST_SCALE': str(self.fast_scale), 'WIIKIT_NULL_GP': '1', **self.extra_env}
         if self.log:
             env['SWBF3_RL_LOG'] = '1'
         d = launch.make_run_dir(self.name)
@@ -122,7 +123,16 @@ class Swbf3Env(gym.Env):
                 raise RuntimeError('the agent did not respawn in 60 s of game time')
         self._neutral()
         self.state = GameState.read(self.br.sh, 0)
-        self.setter.reset(self.state, self.rng)
+        cmds = self.setter.reset(self.state, self.rng) or []
+        if cmds:                                     # state setting: run at the next step, then read the state again
+            before = self.state
+            # shortcut: one command per reset (the last); a queue in the bridge when a setter needs several
+            seq = self.br.command(*cmds[-1])
+            self._advance()
+            self.timing['setter_result'] = self.br.command_result(seq)
+            self.state = GameState.read(self.br.sh, 0, before.goal)
+            if self.state.agent is None:
+                self.state.agent = before.agent
         for d in self.dones:
             d.reset(self.state)
         self.reward_fn.reset(self.state)
@@ -146,6 +156,8 @@ class Swbf3Env(gym.Env):
             self.proc = self.br = None
             return self.obs_builder.build(prev, self.last_action), 0.0, False, True, {'frozen': True}
         self.state = GameState.read(self.br.sh, prev.step + 1, prev.goal)
+        if self.state.step % 10 == 0 and hasattr(self.setter, 'observe'):
+            self.setter.observe(self.state)
         if self.state.agent is None:                # the local player has no soldier this frame (dead, between lives)
             self.state.agent = prev.agent
             self.state.agent.alive = False

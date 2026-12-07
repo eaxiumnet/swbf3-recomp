@@ -76,7 +76,8 @@ assert np.allclose(to_local(np.array([0.0, 1.0]), np.array([1.0, 0.0])), [1.0, 0
 # ---- state setters --------------------------------------------------------------------------
 class StateSetter:
     def reset(self, state: GameState, rng: random.Random):
-        """Called at each episode start with the live state; may set state.goal (no teleport in phase 1)."""
+        """Called at each episode start with the live state; may set state.goal. May return bridge commands
+        [(op, values)] (B.CMD_TELEPORT, B.CMD_HEALTH, ...): the env runs them, steps once and reads the state again."""
 
 
 class RandomGoalSetter(StateSetter):
@@ -102,6 +103,46 @@ class CommandPostGoalSetter(StateSetter):
         if not known:
             return self.fallback.reset(state, rng)
         state.goal = min(known, key=lambda c: float(np.linalg.norm(c[2] - state.agent.pos)))[2].copy()
+
+
+class ReachableGoalSetter(StateSetter):
+    """Start and goal where soldiers have stood: ground the game's own AI walks on, so reachable as a rule.
+
+    A pool of points (2 m grid) collects the positions of living soldiers on the ground (observe(), every few
+    steps, and at each reset). An episode teleports the agent to a pool point (teleport=True) and sets the goal at
+    another pool point dmin..dmax metres from it; until the pool has such a pair, a random goal around the agent.
+    """
+
+    def __init__(self, dmin=8.0, dmax=20.0, teleport=True, max_y=60.0, pool_max=4000):
+        self.dmin, self.dmax, self.teleport, self.max_y, self.pool_max = dmin, dmax, teleport, max_y, pool_max
+        self.pool = {}
+        self.fallback = RandomGoalSetter(dmin, min(dmax, 12.0))
+
+    def observe(self, state):
+        for u in state.units:
+            if u.alive and abs(u.pos[1]) < self.max_y and np.isfinite(u.pos).all() and np.abs(u.pos).sum() > 1:
+                key = (int(u.pos[0] // 2), int(u.pos[2] // 2))
+                if key not in self.pool and len(self.pool) < self.pool_max:
+                    self.pool[key] = np.array(u.pos, np.float32)
+
+    def reset(self, state, rng):
+        self.observe(state)
+        pts = list(self.pool.values())
+        start = np.array(state.agent.pos, np.float32)
+        cmds = []
+        if self.teleport and len(pts) >= 8:
+            for _ in range(20):                      # a start with at least one goal at the right distance
+                s = pts[rng.randrange(len(pts))]
+                if any(self.dmin <= np.linalg.norm(flat(q - s)) <= self.dmax for q in pts):
+                    start = s
+                    cmds.append((B.CMD_TELEPORT, (float(s[0]), float(s[1]) + 0.5, float(s[2]))))
+                    break
+        goals = [q for q in pts if self.dmin <= np.linalg.norm(flat(q - start)) <= self.dmax]
+        if goals:
+            state.goal = goals[rng.randrange(len(goals))].copy()
+        else:
+            self.fallback.reset(state, rng)
+        return cmds
 
 
 # ---- observation builders ---------------------------------------------------------------------

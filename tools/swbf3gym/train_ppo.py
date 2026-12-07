@@ -3,7 +3,8 @@
     py tools/swbf3gym/train_ppo.py random [steps] [name]     # random policy: the loop works, speed
     py tools/swbf3gym/train_ppo.py ppo [timesteps] [n_envs]   # PPO (stable-baselines3), then an evaluation
 
-Task: the agent (the local player, on foot) gets a goal 6-12 m away at a random bearing; observation: the goal
+Task: the agent (the local player, on foot) is teleported to a point where a soldier stood and gets a goal 8-20 m
+away where another soldier stood (ReachableGoalSetter; phase 1 used a random bearing); observation: the goal
 and its velocity in its own frame, its heading, its last action; action: (move_fb, move_lr) in [-1, 1]; reward:
 metres closed on the goal per step + 5 on arrival (1.5 m); episode: arrival, death or 150 steps (10 s of game
 time at frame_skip 4). Needs numpy, gymnasium, torch, stable-baselines3 (a venv: docs/rlgym.md).
@@ -22,8 +23,15 @@ def make(name, log=False):
     act = K.MoveParser()
     return E.Swbf3Env(name, obs=K.GoalObs(2), act=act, reward=K.GoalProgressReward(),
                       done=[K.GoalReachedCondition(1.5), K.AgentDeadCondition(), K.TimeoutCondition(150)],
-                      setter=K.RandomGoalSetter(6, 12), frame_skip=4, log=log,
+                      setter=K.ReachableGoalSetter(8, 20), frame_skip=4, log=log,
                       fast_scale=float(os.environ.get('BF3RL_SCALE', '1')))
+
+
+def scripted(obs):
+    """The baseline: the stick straight at the goal in the agent's frame (GoalObs: right, forward first)."""
+    g = np.asarray(obs[:2], np.float64)
+    n = float(np.linalg.norm(g)) or 1.0
+    return np.array([g[1] / n, g[0] / n], np.float32)
 
 
 def run_episodes(env, policy, n):
@@ -88,13 +96,15 @@ def ppo(timesteps=20000, n_envs=1):
         venv.close()
     env = make('ppo_eval')
     try:
-        trained = run_episodes(env, lambda o: model.predict(o, deterministic=True)[0], 20)
+        run_episodes(env, scripted, 10)              # warm-up: fills the setter's pool of points
+        trained = run_episodes(env, lambda o: model.predict(o, deterministic=True)[0], 40)
+        base = run_episodes(env, scripted, 40)
         rnd = run_episodes(env, lambda o: env.action_space.sample(), 20)
         zero = run_episodes(env, lambda o: np.zeros(2, np.float32), 10)
     finally:
         env.close()
     out = {'timesteps': timesteps, 'n_envs': n_envs, 'train_wall_s': round(train_s, 1), 'trained': trained,
-           'random': rnd, 'stand_still': zero}
+           'scripted': base, 'random': rnd, 'stand_still': zero}
     print(json.dumps(out, indent=1), flush=True)
     return out
 
@@ -103,5 +113,12 @@ if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else 'random'
     if cmd == 'random':
         random_test(int(sys.argv[2]) if len(sys.argv) > 2 else 600, sys.argv[3] if len(sys.argv) > 3 else 'rand0')
+    elif cmd == 'scripted':
+        env = make(sys.argv[2] if len(sys.argv) > 2 else 'scr0')
+        try:
+            run_episodes(env, scripted, 10)
+            print(json.dumps(run_episodes(env, scripted, int(sys.argv[3]) if len(sys.argv) > 3 else 30)), flush=True)
+        finally:
+            env.close()
     else:
         ppo(int(sys.argv[2]) if len(sys.argv) > 2 else 20000, int(sys.argv[3]) if len(sys.argv) > 3 else 1)
