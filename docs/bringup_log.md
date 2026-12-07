@@ -266,15 +266,37 @@ Fix: `SWBF3_MEM2_SIZE` (CMake, default 0x10000000) sets wiikit's
 `WIIKIT_MEM2_SIZE`. With 128 MiB: 10 of 12 Prologue loads reached the
 level, no crash (root ends with 66 MB free); one run stalled on the
 loading screen (below), one missed a menu. With 256 MiB: see the commit.
-Smoke (Instant Action) passes. Why the console fits in 64 MiB is not
-known (the same load needs ~16 MB of root there too, or less is taken
-before the engine starts); not a corruption: the heaps' contents look sane.
+Smoke (Instant Action) passes.
 
-Tested and ruled out: the Remote speaker alarm (SWBF3-PC 0.4.4's lead).
-The game arms it (`OSSetPeriodicAlarm` at 80462498, 405000 ticks = 150 Hz,
-handler 80463AC8: per channel `AXRmtGetSamples`, encode, `WPADSendStreamData`).
-Skipping it (override 80463AC8, kept on: there is no speaker) left the
-crash rate unchanged at 64 MiB (2 of 4). `SWBF3_ALARMLOG=1` lists periodic alarms.
+Why the console fits in 64 MiB (a short look; 256 MiB stays regardless):
+- wiikit takes no guest memory of its own, and our MEM2 arena ends 2 MiB
+  higher than a console's (0x935E0000, IOS has 0x933E0000).
+- Before the root heap the engine takes only its two XFBs (803F25A4).
+- Our FST is 2.1 MB (74,730 entries: `tools/make_fst.py` lists the ~62,000
+  loose files of the DATA folder) where the disc's is 106 KB (3,632). It sits
+  at the top of MEM1, so the MEM1 arena was 2 MB short. The MEM1 heap then
+  misses (545 allocations, 4.2 MB, in one Prologue load, `hw.c:761`) and
+  each miss falls back to root (`SWBF3_MEMSITES=1`: bytes asked per source
+  line, top 25 every 30 s).
+- wiikit now puts a Wii FST over 256 KB at the top of the MEM2 arena, so
+  MEM1 has a console's arena (0x80AF0300..0x817FE000). That moves the 2 MB,
+  it does not free it: with 64 MiB it still crashed. 64 MiB + 2 MiB (the
+  FST's size): 1 crash in 4 instead of about 7 in 10. So the FST is most of
+  the difference; the rest (good runs end with ~2.6 MB of root free) is not
+  found. The biggest spenders are textures (`texHW.c:460`, 9.6 MB), objects
+  (`obHW.c:3485`, 8.2 MB), the 8 MB `tmem.c:72` pool, animations
+  (`CAnimMgr.cpp:1646`, 6.4 MB) and 9,630 small sound allocations
+  (`sound.cpp:2496`).
+
+The Remote speaker alarm (SWBF3-PC 0.4.4's lead) is not this crash. The
+game arms it (`OSSetPeriodicAlarm` at 80462494, alarm 80A3CBE0, 405000
+ticks = 150 Hz, handler 80463AC8: per channel `AXRmtGetSamples`, encode,
+`WPADSendStreamData`). Blanking the handler left the crash rate at 64 MiB
+unchanged (2 of 4). It is now never armed (override 80485634; the handler
+no-op stays as a second line), so a stray write over the alarm cannot become
+an indirect call. `SWBF3_ALARMLOG=1` lists periodic alarms.
+`SWBF3_WATCH=LO:HI` logs each new instruction that writes guest LO..HI
+(guest backtrace, host RIP; Windows: the host page is made read-only).
 
 Open: a stall on the hyperspace screen (1 in 12 at 128 MiB, game still
 presenting, no disc reads after "Loading detail geom"); not caught with
