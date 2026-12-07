@@ -84,6 +84,8 @@ tools below, found through environment variables.
 | numpy | `pip install numpy` | HD UI only |
 | `FrdEmbeddedResCompiler.exe` + `FrdEmbeddedResDecompiler.exe` | community tool by rcases, from the SWBF3 modding community (Discord), packaged as `EmbeddedResCompiler_with_templates` | `FRD_RESCOMP=<folder holding both .exe files>` |
 | `tex_xb_v7/misctex` (`.x2t` files) | your own copy of the Xbox 360 build (70217) of the game | `X360_MISCTEX=<...>/assets/bf/tex_xb_v7/misctex` |
+| Battlefront II (2005) LVL folder | your own copy: `DATA/_LVL_PS2` of the PS2 disc or `_LVL_PC` of a PC install (`tools/convert/README.md`) | `SWBF2_LVL=<folder holding CORE.LVL and SIDE/>` |
+| the converters `dsp`, `lvlsnd`, `odf` | `tools/convert` (Rust, `cargo build --release`; built on first use when cargo is installed) | `CONVERT_BIN=<folder>` (optional) |
 
 The compiler and decompiler are Windows programs that turn the game's compiled
 manager files (`*.war`) into editable `.res` text and back, using the game's
@@ -102,6 +104,8 @@ community, put them anywhere, set `FRD_RESCOMP`.
 | `30-fog-distance` | 0 | pushes the Wii fog back on 6 maps | `FRD_RESCOMP` |
 | `40-tree-lod` | 0 | Endor trees keep detailed models farther | `FRD_RESCOMP` |
 | `60-bolt-range` | 0 | vehicle/turret bolts reach 400 m | `FRD_RESCOMP` |
+| `70-bf2-menu-sound` | 0 | the menu select sound becomes Battlefront II's menu accept sound | `SWBF2_LVL` |
+| `71-bf2-rifles` | 0 | the four infantry rifles take Battlefront II's rifle stats | `SWBF2_LVL`, `FRD_RESCOMP` |
 | `90-example-string` | 0 | template: one changed string | nothing |
 
 ### 10-prompt-fixes
@@ -171,6 +175,16 @@ A 20-line template: reads a string table from DATA, changes one string, writes
 it to `disc/`. It changes the main menu hint to a longer text, which also proves
 that a replacement of a different size works.
 
+### 70-bf2-menu-sound and 71-bf2-rifles
+
+Ports from Star Wars Battlefront II (2005), built by the converters in `tools/convert`
+from your own BF2 copy (`tools/convert/README.md`). 70 pulls `shell_menu_accept` out of
+BF2's `CORE.LVL` sound bank and encodes it as `hud/gui_select.dsp` with that file's rate,
+loop flag and padding. 71 maps BF2's rifleman rifles (damage, ShotDelay, RoundsPerClip,
+bolt Velocity and LifeSpan; damage scaled from BF2's 400-health trooper to SWBF3's
+`soldier_healthcomponent` fullhealth) onto `bfdc15BR`, `bfE5Blaster`, `bfE11BR`, `bfa280BR`
+in `guninfomgr.war` (`mapping.json`); the `_up` upgrades keep SWBF3's values.
+
 ## Writing a mod
 
 1. `mods/NN-name/mod.ini`.
@@ -200,6 +214,8 @@ Tested with wiiboot (a copy of the 2026-12-06 build), scripted input like the re
 | `10-prompt-fixes` | built, string file served on every boot; the training level itself was **not** played, so the Rancor hint is unverified in game |
 | `20-hd-ui` | 256 cap: title, menus, Instant Action map list, spawn menu and HUD draw, match loads (Kashyyyk, 2 of 2 reached); 512 and 1024 caps crash the level load (memory, above); the 640x360 logo draws |
 | `30-fog-distance`, `40-tree-lod`, `60-bolt-range` | built; decompile-diff shows only the intended lines; served; Kashyyyk match loads and runs with all three. **No visual or in-play A/B was captured**: the scripted spawn looks at a hangar ceiling, so fog, tree LOD (Endor) and bolt range (needs a vehicle) are unverified |
+| `70-bf2-menu-sound` | built from the BF2 PS2 disc; served; **plays**: an `WIIKIT_AXTRACE` run of the menu walk shows AX voice output equal, 4 samples at a time, to the new file's own decode at every menu A press (540 voice frames, `tools/convert/scripts/ax_match.py`), and the original sound nowhere |
+| `71-bf2-rifles` | built from the BF2 PS2 disc; decompile-diff shows only the 24 mapped lines; served; Instant Action match loads and plays with 70 and 71 on, no fatal log lines. Damage/rate in combat not measured |
 
 Known problems of the base build that you will meet while testing (not caused by mods):
 
