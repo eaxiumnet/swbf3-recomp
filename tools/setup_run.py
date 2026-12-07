@@ -47,12 +47,17 @@ def main():
     if os.path.exists(os.path.join(ext, "sys", "fst.orig.bin")):   # a fresh copy of the disc's FST
         os.replace(os.path.join(ext, "sys", "fst.bin"), os.path.join(ext, "sys", "fst.orig.bin"))
     mods = [] if a.no_mods else modlib.discover(a.mods, a.enable, a.disable)
+    prev = []
     for m in mods:
-        if m.on and (a.build or a.rebuild) and (a.rebuild or not m.built()):
+        if not m.on:
+            continue
+        if (a.build or a.rebuild) and (a.rebuild or not m.built()):
             print(f"building mod {m.folder} ...")
-            if not modlib.build(m, a.data):
+            if not modlib.build(m, a.data, prev):
                 print(f"mod {m.folder}: build FAILED; skipped")
                 m.on = False
+                continue
+        prev.append(m.disc)
     modlib.apply(mods, ext)
     subprocess.check_call([sys.executable, os.path.join(HERE, "make_fst.py"), ext])
 
