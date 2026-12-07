@@ -303,6 +303,47 @@ presenting, no disc reads after "Loading detail geom"); not caught with
 logs yet (4 runs with `SWBF3_DVDLOG`/`SWBF3_GPWATCH` all loaded).
 `WIIKIT_NOFOCUS=1` opens the window without taking focus (scripted runs).
 
+## P2 (engine plan): native disc reads
+
+The engine reads the disc through its own thin layer (803EFE5C..803F0CD8):
+`hwFileOpen/Seek/Read/Close` over a table of 64 `DVDFileInfo`s (0x48 bytes,
+8096F7F0: start +0x30, length +0x34, position +0x3C, flags +0x46),
+`hwStreamOpen/ReadAsync/IsReady/Close` over 32 more (809709F0; base +0x40,
+ready +0x44), and Havok's reader (`DVDFastOpen`/`DVDReadPrio`). Every read went
+DVD SDK -> IPC -> wiikit's emulated DI and completed after the reply latency.
+
+Now (overrides, `config/overrides.txt`; `--override ADDR=off` gives the old path):
+- `DVDReadPrio` (804A3CBC) reads the file's bytes from the host at once:
+  `disc_read((startAddr + (offset >> 2)) << 2)`, as the SDK addresses it. This serves
+  `hwFileRead` and Havok.
+- `hwStreamReadAsync` (803F0A70) reads at once on the calling thread, does the
+  original's bookkeeping (position += size rounded to 32), then sets ready = 1 last.
+  The original sets ready = 0 *after* issuing the read, so a completion that lands
+  before that store is lost: B8's race. A worker thread could lose it the same way,
+  so the read is synchronous.
+- Opens, seeks and closes stay the game's code (the FST lookup is guest CPU work,
+  and the FST is already out of MEM1, B13). `disc_read` takes a mutex (the
+  emulated DI shares its file-handle cache).
+
+A/B, the same binary, 4 runs of each of 3 loads per mode (24 loads), fresh NAND
+each run. Load = the level's `loading_planet` lookup to the match start
+(Prologue: to its last detail-geom line, as it then waits for A):
+
+| load | IPC (old) | native |
+|---|---|---|
+| Prologue | 6.5 s (5.4-7.9) | 3.6 s (3.2-4.3) |
+| Instant Action, default map | 9.1 s (7.5-10.6) | 6.1 s (4.8-7.9) |
+| Instant Action, Hoth | 10.4 s (7.4-16.0) | 6.4 s (5.5-8.1) |
+
+24 of 24 loads reached the level in both modes: no crash, stall, GPU-hang
+recovery or failed allocation. The rare loading-screen stall (1 in 12 before)
+did not show in either mode, so whether P2 removes it is not shown. A 7-minute
+native match: no crash (sound streams open and close throughout).
+
+Not done: NAND. Saves (`CGameSaveFileStream`: sync `NANDRead/Write/Seek`), the
+SDK's own SC/play-record code and an async engine reader (803E16AC) all use it,
+with async callback chains; a native NAND layer is its own step.
+
 ## Dev preview (playable build)
 
 * `tools/run.bat` / `tools/run.ps1`: one command from a fresh clone (README

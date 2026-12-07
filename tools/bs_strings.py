@@ -48,6 +48,21 @@ class Bs:
         self.ents[i][0] = len(self.pool)
         self.pool += s.encode("utf-8") + b"\0"
 
+    def add_text(self, key: str, s: str):
+        """Add a string (or replace its text if the key exists): the hash table stays sorted."""
+        import bisect
+        h = int(key, 16) if key.lower().startswith("0x") else hash_id(key.encode())
+        if h in self.hashes:
+            return self.set_text(self.hashes.index(h), s)
+        empty = next((e[1] for e in self.ents if self.cstr(e[1]) == b"" and self.cstr(e[2]) == b"" and e[1] == e[2]), None)
+        if empty is None:
+            empty = len(self.pool)
+            self.pool += b"\0"
+        i = bisect.bisect(self.hashes, h)
+        self.hashes.insert(i, h)
+        self.ents.insert(i, [len(self.pool), empty, empty, 0])
+        self.pool += s.encode("utf-8") + b"\0"
+
     def find(self, key: str) -> int:
         if key.isdigit():
             return int(key)

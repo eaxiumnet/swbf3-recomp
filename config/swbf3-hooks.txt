@@ -27,6 +27,8 @@ MIXInit                      # A1: its table is sized for the voice count
 80463AC8   # the Remote speaker alarm handler: a no-op (src/swbf3_layer.cpp)
 8014FC04   # melee_component_bf::vf43: W8, the hero moves relative to facing (src/swbf3_layer.cpp)
 8030676C   # GetButtonNumFromRuleName: the hero prompt's glyph (src/swbf3_layer.cpp)
+804A3CBC   # DVDReadPrio: P2 native disc read (src/swbf3_layer.cpp)
+803F0A70   # hwStreamReadAsync: P2 native stream read
 8005942C                     # AIGroupBF::sub_8005942C: route-chain copy; bounded (docs/fixes.md #1)
 8018BB54                     # create_GUI_Menu_Scoreboard_BF: logged with SWBF3_FIXLOG=1
 8000772C                     # AI brain SetLabel(fmt, ...): bot probe (docs/fixes.md #5)

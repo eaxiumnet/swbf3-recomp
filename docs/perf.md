@@ -112,3 +112,9 @@ outermost functions only):
 
 Only 22 guest functions appear at all (the list is cut by the sampler's top-80-addresses rule and by the small
 share). `py -3 tools/autotest/profile.py <run> <exe> --guest --top 30` makes the list.
+
+## Plan-based vertex decode (merged to master)
+`gx.cpp`'s `decode_vertices` runs a cached per-(VCD, VAT, matrix registers) plan instead of deciding per vertex; output
+bit-identical to the old decoder over 12.9 million draws of a Tatooine match. Game-thread vertex+texture ms in the match,
+same scene, new / old: 4.3 / 5.35, 4.5 / 7.0, 2.8 / 4.2 (about 20 to 35 % less); match fps unchanged within the noise
+(44.9 / 44.0 median). Smoke passes. The GP thread work (opt-in, not stable) is on `render-thread`.

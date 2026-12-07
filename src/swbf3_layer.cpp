@@ -7,6 +7,8 @@
 #include <windows.h>
 #endif
 #include "video.h"
+#include "disc.h"
+#include "mem.h"
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -30,7 +32,7 @@
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
     o_alloc, o_expalloc, o_periodic, o_explosion, o_effect_slot, o_effect_spawn, o_flak_tick, o_dist2, o_attack, o_approach, o_lead, o_fire,
-    o_melee_move, o_rule_button;
+    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read;
 uint32_t g_missile_st = 0; bool g_missile_set = false; float g_missile_val = 0;   // ai_pilot_missiles
 std::map<uint32_t, double> g_missile_last;   // pilot state -> time of its last secondary
 double now_s() { static auto t0 = std::chrono::steady_clock::now(); return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
@@ -559,6 +561,34 @@ void install() {
             static bool said = false;
             if (!said) { said = true; rt_log("hint: [holocronSwitcherOn] -> button %d", (int32_t)c.r[3]); }
         }
+    });
+    // Engine plan P2: native disc reads. The engine reads through its own thin
+    // layer (hwFileRead -> DVDReadPrio, hwStreamReadAsync -> DVDReadAsyncPrio,
+    // Havok's reader -> DVDReadPrio); each went DVD SDK -> IPC -> wiikit's
+    // emulated DI, completing after the reply latency (B8's race). Both reads
+    // are now served from the host at once, on the calling thread: no IPC, no
+    // callback. A stream read sets its "ready" flag (+0x44) itself, last, after
+    // the bookkeeping the original does after its call: a completion delivered
+    // before that store is what B8 lost. (A worker thread could beat that
+    // store the same way, so it is synchronous.) Opens, seeks and closes stay
+    // the game's own code (the guest FST lookup has no IPC).
+    o_dvd_read_prio = rt_override(0x804A3CBC, "DVDReadPrio (native: read from the host, no IPC)", [](PPCContext& c) {
+        uint32_t fi = c.r[3], dst = c.r[4], len = c.r[5], off = c.r[6];   // (DVDFileInfo*, addr, len, offset, prio)
+        if ((int32_t)len <= 0 || dst < 0x80000000u || (uint64_t)dst + len > WIIKIT_MEM2_END) { o_dvd_read_prio(c); return; }
+        uint64_t at = (uint64_t)(ld32(fi + 0x30) + (off >> 2)) << 2;   // as the SDK: startAddr + (offset >> 2), Wii words
+        disc_read(at, host(dst), len);
+        c.r[3] = len;
+    });
+    o_stream_read = rt_override(0x803F0A70, "hwStreamReadAsync (native: read now, then ready)", [](PPCContext& c) {
+        uint32_t h = c.r[3], dst = c.r[4], off = c.r[5], size = c.r[6];  // (handle, dst, offset, size, prio)
+        uint32_t e = h < 0x40 ? 0x8096F7F0 + h * 0x48 : h < 0x60 ? 0x809709F0 + (h - 0x40) * 0x48 : 0;
+        uint32_t n = (size + 0x1F) & ~0x1Fu;
+        if (!e || (dst & 0x1F) || dst < 0x80000000u || (uint64_t)dst + n > WIIKIT_MEM2_END) { o_stream_read(c); return; }
+        uint32_t pos = ld32(e + 0x40) + off;                             // the stream's base + offset (hwFileSeek, set)
+        disc_read(((uint64_t)ld32(e + 0x30) << 2) + pos, host(dst), n);
+        st32(e + 0x3C, pos + n);
+        st16(e + 0x44, 1);                                               // ready, as hwStreamReadCallback sets it
+        c.r[3] = 1;
     });
     if (const char* w = std::getenv("SWBF3_WATCH")) write_watch(w);
     if (std::getenv("SWBF3_MEMWATCH")) std::thread(mem_watch).detach();
