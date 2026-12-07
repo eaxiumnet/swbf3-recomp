@@ -64,7 +64,9 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
     * Shaders are compiled by glslang and cached as `*.vk.spv` in the shader cache.
   * GX logic ops (numbered as VkLogicOp) and the texture LOD range are applied through the NVRHI
     patch. No run so far has drawn with a logic op.
-  * Known gap: the shader-list warm-up is not done; the SPIR-V cache covers the second run.
+  * The shader-list warm-up is done: the listed programs the SPIR-V cache lacks are compiled a few per
+  poll (a 2 ms budget), so the first run with a list does not compile them mid-match (measured:
+  151 of 151 programs in 1.1 s at boot).
   * CPU cost: originally 2.8-3.0 ms a frame on the title against GL's 0.7. Measured with in-code
     timers (a thread-suspending sampler starved the renderer), then fixed:
     * EFB-copy textures are pooled by size. The game copies to one address at alternating sizes, so
