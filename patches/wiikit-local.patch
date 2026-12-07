@@ -479,10 +479,20 @@ index 8fa3ddb..b9711a7 100644
      if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
      SDL_GLContext ctx = SDL_GL_CreateContext(win);
 diff --git a/runtime/video.h b/runtime/video.h
-index 3853216..6fa11ae 100644
+index 3853216..9484f31 100644
 --- a/runtime/video.h
 +++ b/runtime/video.h
-@@ -89,8 +89,18 @@ void video_configure(const VideoOptions& o);
+@@ -78,6 +78,9 @@ struct VideoOptions {
+     // the background as the game starts, before it first draws with them.
+     std::string shader_list;                 // the list this machine's runs add to; empty = none
+     std::vector<std::string> shader_lists;   // lists only read (--shader-list): a port's own
++    std::string renderer;                    // the backend (a port's renderer: gl, vulkan); empty = the port's default
++    int msaa = 1;                            // samples per EFB pixel
++    int aniso = 1;                           // maximum anisotropy of mip-mapped linear sampling
+     int input = -1;                          // channel 1's sources, INPUT_MODE_* (windows.h has INPUT_*); -1: the key file's
+ };
+ enum { INPUT_MODE_AUTO, INPUT_MODE_PAD, INPUT_MODE_KEYBOARD };
+@@ -89,8 +92,18 @@ void video_configure(const VideoOptions& o);
  // sign of KPAD's acc.z then, while a game's expectation is found out)
  // The Nunchuk (for a game that plays with one: wpad_set_nunchuk): C and Z in
  // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).
@@ -503,7 +513,7 @@ index 3853216..6fa11ae 100644
  // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
  // DualSense, Switch Pro...) are Classic Controllers, on channels in the
 diff --git a/runtime/wiiboot.cpp b/runtime/wiiboot.cpp
-index 245344a..efb3c82 100644
+index 245344a..97b70f0 100644
 --- a/runtime/wiiboot.cpp
 +++ b/runtime/wiiboot.cpp
 @@ -48,7 +48,7 @@ int main(int argc, char** argv) {
@@ -515,7 +525,17 @@ index 245344a..efb3c82 100644
                               "                            [--input auto|pad|keyboard]\n");
          return 2;
      }
-@@ -83,6 +83,10 @@ int main(int argc, char** argv) {
+@@ -66,6 +66,9 @@ int main(int argc, char** argv) {
+         else if (!std::strcmp(argv[i], "--no-video")) vo.enabled = false;
+         else if (!std::strcmp(argv[i], "--no-audio")) audio = false;
+         else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) vo.scale = std::atoi(argv[++i]);
++        else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) vo.renderer = argv[++i];
++        else if (!std::strcmp(argv[i], "--msaa") && i + 1 < argc) vo.msaa = std::max(1, std::atoi(argv[++i]));
++        else if (!std::strcmp(argv[i], "--aniso") && i + 1 < argc) vo.aniso = std::max(1, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--frames-ahead") && i + 1 < argc) vo.frames_ahead = std::max(1, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--dump") && i + 1 < argc) vo.dump_dir = argv[++i];
+         else if (!std::strcmp(argv[i], "--dump-every") && i + 1 < argc) vo.dump_every = std::max(1, std::atoi(argv[++i]));
+@@ -83,6 +86,10 @@ int main(int argc, char** argv) {
              ++i;
          } else if (!std::strcmp(argv[i], "--fullscreen")) vo.fullscreen = true;
          else if (!std::strcmp(argv[i], "--keys") && i + 1 < argc) vo.keys = argv[++i];
