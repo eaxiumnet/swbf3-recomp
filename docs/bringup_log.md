@@ -398,3 +398,24 @@ flight steering and lightsaber slices; see controls.md), a real pad not
 tried (none on the test PC), the "[ART] No lights setup" overlay, odd
 planet models in the Instant Action list, 60-70 s level loads, the network
 menus (no network).
+
+## The OS handler tables (interrupt dispatch guard)
+
+`__OSDispatchInterrupt` (8048ACA4, override `8048ACA4`) checks the OS
+handler tables in low memory before it dispatches: `OSExceptionTable`
+(80003000, 16 entries) and `__OSInterruptHandlerTable` (80003040, 32). A
+non-zero entry must be a guest function (`ppc_lookup`); one that is not is
+logged (the first time with the 256 bytes at 80003000) and put back to its
+last good value (0 if it never had one). 800030C0.. is OS data, not
+pointers, and is not checked. This is defensive: the other port saw "OS
+callback pointer overwritten with data" in long matches (SWBF3-PC 0.5.0
+spec; our code), after which an interrupt jumps into garbage and the game
+dies.
+
+`SWBF3_WATCH=LO:HI[,LO:HI...]` (up to 4 ranges, `src/swbf3_layer.cpp`)
+names the writer: the host pages are made read-only, a write faults, and
+each new writing instruction is logged with its guest backtrace and host
+RIP, e.g. `SWBF3_WATCH=80003000:80003100`.
+
+Status: GL smoke passes with it on (2026-12-07, `runtime` branch). A
+20-minute match with the watch on the tables: pending.
