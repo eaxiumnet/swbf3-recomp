@@ -494,18 +494,21 @@ void install() {
     });
     // Blank hint icon: "Play as <hero>? [holocronSwitcherOn] to accept" is the
     // PS3/360 string; the Wii mapper has no rule of that name (the Wii takes the
-    // hero through the holocron switcher: 1, then A), so
-    // CPlayerInputMapper::GetButtonNumFromRuleName (8030676C, (mapper, name) ->
-    // button or -1) found nothing and the glyph was empty. A miss on that name
-    // is asked again as "awarenessHolocronToggle" (the DOL's string at 80672A70).
-    o_rule_button = rt_override(0x8030676C, "GetButtonNumFromRuleName (holocronSwitcherOn -> the Wii's 1 button)", [](PPCContext& c) {
-        uint32_t mapper = c.r[3], name = c.r[4];
+    // hero through the holocron switcher: 1, then A), so nothing was drawn. The
+    // hint expander (8006B980) copies a [tag] into a 32-byte name and asks
+    // 803067F8 (mapper, name, ?, out, room, ?) to write the button's glyph; a
+    // miss (0) on that name is asked again as "awarenessHolocronToggle".
+    o_rule_button = rt_override(0x803067F8, "hint glyph writer (holocronSwitcherOn -> the Wii's 1 button)", [](PPCContext& c) {
+        PPCContext in = c;
         o_rule_button(c);
-        if ((int32_t)c.r[3] == -1 && name && guest_str(name) == "holocronSwitcherOn") {
-            c.r[3] = mapper; c.r[4] = 0x80672A70;
+        if (c.r[3] == 0 && in.r[4] && guest_str(in.r[4]) == "holocronSwitcherOn") {
+            const char alias[] = "awarenessHolocronToggle";
+            for (uint32_t i = 0; i < sizeof alias; ++i) st8(in.r[4] + i, (uint8_t)alias[i]);
+            uint32_t lr = c.lr;
+            c = in; c.lr = lr;
             o_rule_button(c);
             static bool said = false;
-            if (!said) { said = true; rt_log("hint: [holocronSwitcherOn] -> button %d", (int32_t)c.r[3]); }
+            if (!said) { said = true; rt_log("hint: [holocronSwitcherOn] -> %s", c.r[3] ? "the 1 button's glyph" : "still nothing"); }
         }
     });
     // Engine plan P2: native disc reads. The engine reads through its own thin
