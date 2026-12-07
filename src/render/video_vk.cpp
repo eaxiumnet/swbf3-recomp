@@ -48,7 +48,15 @@ constexpr int EFB_W = 640, EFB_H = 528;
 int S = 1;
 SDL_Window* win = nullptr;
 
-uint32_t bp[0x100], xf[XF_HOST_END];          // XF and the host words a port injects (video.h)
+// XF, the host words a port injects (video.h), and this renderer's own words after them (R3 step 4):
+// XV_PREV the previous frame's value of the position matrices (XF 0x000-0x0FF, from VC_XFPREV),
+// XV_VALID one flag per 4-word row (set by VC_XFPREV, cleared by any other load of the row and at
+// the frame's end), XV_REL the camera's motion (eye now to eye last frame, 3x4), XV_PPROJ last
+// frame's projection (p0-p3), XV_SC the target's scale: what the vertex shader's motion vectors use;
+// XV_JIT the upscaler's jitter (x, y)
+constexpr uint32_t XV_PREV = 0x1080, XV_VALID = 0x1180, XV_REL = 0x11C0, XV_PPROJ = 0x11CC, XV_SC = 0x11D0, XV_JIT = 0x11D1,
+                   XV_END = 0x11E0;
+uint32_t bp[0x100], xf[XV_END];
 bool xf_dirty = true;
 int32_t tev_reg[4][4], tev_konst[4][4];
 VideoStats cnt;
@@ -87,13 +95,15 @@ nvrhi::EventQueryHandle frame_done[2];
 // motion vectors, until the upscaler takes it to out_t, where the HUD is drawn. T is the target drawn
 // into now, SC its scale (EFB pixels to target pixels; fractional for the scene).
 struct Target {
-    nvrhi::TextureHandle col, draw, dep, mv;
+    nvrhi::TextureHandle col, draw, dep, mv, omv;   // omv: what draws write (R3 step 4), mv: the upscaler's
     nvrhi::FramebufferHandle fb, mv_fb;
     nvrhi::BindingSetHandle copy_set;
     float s = 1;
     int w = 0, h = 0;
 };
 Target out_t, scene_t;
+bool obj_mv = false;                // R3 step 4: draws in the scene write their own motion (Target::omv)
+constexpr float MV_NONE = 60000.0f; // omv where no draw wrote: the camera's motion is used there
 Target* T = &out_t;
 float SC = 1;
 int px(int v) { return (int)std::lround((float)v * SC); }
@@ -124,7 +134,7 @@ std::unordered_map<uint32_t, Tex> texs, efb_copies, xfbs;
 uint64_t map_src[8];
 uint32_t last_xfb = 0;
 
-struct Prog { nvrhi::ShaderHandle vs, fs; uint32_t id; };
+struct Prog { nvrhi::ShaderHandle vs, fs, fs_mv; uint32_t id; };   // fs_mv: fs that also writes motion (R3)
 std::unordered_map<std::string, Prog*> programs, programs_by_source;
 std::unordered_map<uint64_t, nvrhi::GraphicsPipelineHandle> pipelines;
 std::unordered_map<uint64_t, nvrhi::SamplerHandle> samplers;
@@ -158,7 +168,7 @@ void replace(std::string& s, const std::string& a, const std::string& b) {
 }
 
 // bumped whenever vk_vs/vk_fs change what they write: SPIR-V cached by an older rewrite is not used
-constexpr const char* VK_REWRITE = "vk-rewrite-3";
+constexpr const char* VK_REWRITE = "vk-rewrite-4";
 const char* PC_BLOCK = "layout(push_constant) uniform PC { uint xf_base; uint ps_index; } pc;\n";
 
 // gxshader.cpp's GLSL for GL to Vulkan GLSL
@@ -167,10 +177,32 @@ void vk_vs(std::string& s) {
             std::string("layout(std430, set = 0, binding = 8) readonly buffer Ring { uvec4 ring[]; };\n") + PC_BLOCK +
                 "uint XU(uint a) { return ring[pc.xf_base + (a >> 2)][a & 3u]; }");
     replace(s, "out vec4 v_col0;\nout vec4 v_col1;\nout vec3 v_tc[8];",
-            "layout(location = 0) out vec4 v_col0;\nlayout(location = 1) out vec4 v_col1;\nlayout(location = 2) out vec3 v_tc[8];");
-    // R3: the upscaler's jitter on perspective draws (host XF words 0x1070/1, EFB pixels; 0 when not upscaling)
+            "layout(location = 0) out vec4 v_col0;\nlayout(location = 1) out vec4 v_col1;\nlayout(location = 2) out vec3 v_tc[8];\n"
+            "layout(location = 10) out vec3 v_mc;\nlayout(location = 11) out vec3 v_mp;");
+    // R3: the upscaler's jitter on perspective draws (XV_JIT, EFB pixels; 0 when not upscaling)
     replace(s, "    gl_Position = clip;", "    gl_Position = clip;\n    gl_PointSize = 1.0;\n"
-               "    if (XU(0x1026u) == 0u) gl_Position.xy += vec2(X(0x1070u) / abs(X(0x101Au)), X(0x1071u) / abs(X(0x101Bu))) * clip.w;");
+               "    if (XU(0x1026u) == 0u) gl_Position.xy += vec2(X(0x11D1u) / abs(X(0x101Au)), X(0x11D2u) / abs(X(0x101Bu))) * clip.w;\n"
+               // R3 step 4: where the vertex was last frame (its matrix's previous value, or the camera's
+               // motion alone), both unjittered, in target pixels times w (divided per pixel)
+               "    {\n"
+               "        vec2 mk = vec2(abs(X(0x101Au)), abs(X(0x101Bu))) * X(0x11D0u);\n"
+               "        v_mc = vec3(clip.xy * mk, clip.w);\n"
+               "        vec3 q;\n"
+               "        if (XU(0x1180u + (pm >> 2u)) != 0u) q = vec3(dot(R(0x1080u + pm), p), dot(R(0x1084u + pm), p), dot(R(0x1088u + pm), p));\n"
+               "        else { vec4 pe = vec4(pos, 1.0); q = vec3(dot(R(0x11C0u), pe), dot(R(0x11C4u), pe), dot(R(0x11C8u), pe)); }\n"
+               "        vec2 c2 = vec2(X(0x11CCu) * q.x + X(0x11CDu) * q.z, X(0x11CEu) * q.y + X(0x11CFu) * q.z);\n"
+               "        if (X(0x101Au) < 0.0) c2.x = -c2.x;\n"
+               "        if (X(0x101Bu) < 0.0) c2.y = -c2.y;\n"
+               "        v_mp = XU(0x1026u) == 0u ? vec3(c2 * mk, -q.z) : v_mc;\n"
+               "    }");
+}
+// the fragment shader that also writes the motion: no dual-source output (a second attachment may not
+// be written with one), so used only where blending is off
+void vk_fs_mv(std::string& s) {
+    replace(s, "layout(location = 0, index = 0) out vec4 o_col;\nlayout(location = 0, index = 1) out vec4 o_blend;",
+            "layout(location = 0) out vec4 o_col;\nvec4 o_blend;\nlayout(location = 1) out vec2 o_mv;\n"
+            "layout(location = 10) in vec3 v_mc;\nlayout(location = 11) in vec3 v_mp;");
+    replace(s, "void main() {\n", "void main() {\n    o_mv = v_mp.z > 1e-6 && v_mc.z > 1e-6 ? v_mp.xy / v_mp.z - v_mc.xy / v_mc.z : vec2(0.0);\n");
 }
 void vk_fs(std::string& s) {
     size_t a = s.find("layout(std140, binding = 1) uniform PS {");
@@ -275,28 +307,37 @@ Prog* program_for_key(uint8_t vflags) {
         programs.emplace(std::move(key), it->second);
         return it->second;
     }
-    uint64_t hash = source_hash(std::string(VK_REWRITE) + source);
-    std::vector<uint32_t> vspv, fspv;
+    uint64_t hash = source_hash(std::string(VK_REWRITE) + (obj_mv ? "+mv" : "") + source);
+    std::vector<uint32_t> vspv, fspv, mspv;
     bool cached = false;
     if (!opt.shader_cache.empty()) {
         if (FILE* f = std::fopen(cache_path(hash).c_str(), "rb")) {
-            uint32_t n[2] = {};
-            if (std::fread(n, 4, 2, f) == 2 && n[0] < (1u << 22) && n[1] < (1u << 22)) {
+            uint32_t n[3] = {};
+            int k = obj_mv ? 3 : 2;
+            if (std::fread(n, 4, k, f) == (size_t)k && n[0] < (1u << 22) && n[1] < (1u << 22) && n[2] < (1u << 22)) {
                 vspv.resize(n[0]);
                 fspv.resize(n[1]);
-                cached = std::fread(vspv.data(), 4, n[0], f) == n[0] && std::fread(fspv.data(), 4, n[1], f) == n[1];
+                mspv.resize(n[2]);
+                cached = std::fread(vspv.data(), 4, n[0], f) == n[0] && std::fread(fspv.data(), 4, n[1], f) == n[1] &&
+                         std::fread(mspv.data(), 4, n[2], f) == n[2];
             }
             std::fclose(f);
         }
     }
     if (!cached) {
         vk_vs(vs);
+        std::string fsm = fs;
         vk_fs(fs);
+        if (obj_mv) {
+            vk_fs(fsm);
+            vk_fs_mv(fsm);
+        }
         if (const char* dir = std::getenv("WIIKIT_SHADERDUMP")) {           // debugging: the Vulkan sources
             std::string path = std::string(dir) + "/vkprog_" + std::to_string(cnt.programs) + ".glsl";
-            if (FILE* f = std::fopen(path.c_str(), "w")) { std::fprintf(f, "%s\n// ---- fragment\n%s", vs.c_str(), fs.c_str()); std::fclose(f); }
+            if (FILE* f = std::fopen(path.c_str(), "w")) { std::fprintf(f, "%s\n// ---- fragment\n%s\n// ---- fragment with motion\n%s", vs.c_str(), fs.c_str(), fsm.c_str()); std::fclose(f); }
         }
-        if (!glsl_to_spirv(EShLangVertex, vs, vspv) || !glsl_to_spirv(EShLangFragment, fs, fspv)) {
+        if (!glsl_to_spirv(EShLangVertex, vs, vspv) || !glsl_to_spirv(EShLangFragment, fs, fspv) ||
+            (obj_mv && !glsl_to_spirv(EShLangFragment, fsm, mspv))) {
             programs_by_source.emplace(source, nullptr);
             programs.emplace(std::move(key), nullptr);
             return nullptr;
@@ -305,10 +346,11 @@ Prog* program_for_key(uint8_t vflags) {
             std::error_code ec;
             std::filesystem::create_directories(opt.shader_cache, ec);
             if (FILE* f = std::fopen(cache_path(hash).c_str(), "wb")) {
-                uint32_t n[2] = {(uint32_t)vspv.size(), (uint32_t)fspv.size()};
-                std::fwrite(n, 4, 2, f);
+                uint32_t n[3] = {(uint32_t)vspv.size(), (uint32_t)fspv.size(), (uint32_t)mspv.size()};
+                std::fwrite(n, 4, obj_mv ? 3 : 2, f);
                 std::fwrite(vspv.data(), 4, vspv.size(), f);
                 std::fwrite(fspv.data(), 4, fspv.size(), f);
+                std::fwrite(mspv.data(), 4, mspv.size(), f);
                 std::fclose(f);
             }
         }
@@ -318,6 +360,7 @@ Prog* program_for_key(uint8_t vflags) {
     }
     Prog* p = new Prog{dev->createShader(nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Vertex), vspv.data(), vspv.size() * 4),
                        dev->createShader(nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Pixel), fspv.data(), fspv.size() * 4),
+                       mspv.empty() ? nullptr : dev->createShader(nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Pixel), mspv.data(), mspv.size() * 4),
                        (uint32_t)cnt.programs++};
     programs_by_source.emplace(std::move(source), p);
     programs.emplace(std::move(key), p);
@@ -499,7 +542,8 @@ void ensure_tex(Tex& t, int w, int h, int levels, bool target, const char* name)
 
 // util pipelines: kind 0 copy (fmt: target), 1 clear (mask bits), 2 present (fmt)
 nvrhi::GraphicsPipelineHandle util_pipe(int kind, nvrhi::IFramebuffer* fb, uint32_t extra) {
-    uint64_t k = (uint64_t)kind << 56 | (uint64_t)(uint32_t)fb->getFramebufferInfo().colorFormats[0] << 32 | extra;
+    uint64_t k = (uint64_t)kind << 56 | (uint64_t)fb->getFramebufferInfo().colorFormats.size() << 52 |
+                 (uint64_t)(uint32_t)fb->getFramebufferInfo().colorFormats[0] << 32 | extra;
     if (auto it = util_pipes.find(k); it != util_pipes.end()) return it->second;
     nvrhi::GraphicsPipelineDesc d;
     d.renderState.rasterState.setCullNone().setScissorEnable(true).setDepthClipEnable(true);
@@ -509,6 +553,7 @@ nvrhi::GraphicsPipelineHandle util_pipe(int kind, nvrhi::IFramebuffer* fb, uint3
     } else if (kind == 1) {
         d.setVertexShader(fs_vs).setPixelShader(clear_fs).addBindingLayout(copy_layout);
         d.renderState.blendState.targets[0].setColorWriteMask((nvrhi::ColorMask)(extra & 15));
+        d.renderState.blendState.targets[1].setColorWriteMask(nvrhi::ColorMask(0));
         bool zw = extra >> 4 & 1;
         d.renderState.depthStencilState.setDepthTestEnable(zw).setDepthWriteEnable(zw).setDepthFunc(nvrhi::ComparisonFunc::Always);
     } else {
@@ -620,7 +665,8 @@ nvrhi::GraphicsPipelineHandle draw_pipe(Prog* p, uint8_t prim, bool tri, uint32_
     uint32_t prim_class = prim == 0x80 || prim == 0x88 ? 0x90 : prim;
     // the pipeline's state, packed: what of zm, cm, alpha, cull and the primitive it depends on
     uint64_t k = (uint64_t)p->id << 32 | (uint64_t)(zm & 0x1F) << 24 | (uint64_t)(cm & 0xFFFB) << 8 |
-                 (uint64_t)has_alpha << 7 | (uint64_t)(tri ? cull : 0) << 5 | (uint64_t)((prim_class - 0x90) >> 3) | (uint64_t)(prim == 0x80 || prim == 0x88) << 3;
+                 (uint64_t)has_alpha << 7 | (uint64_t)(tri ? cull : 0) << 5 | (uint64_t)((prim_class - 0x90) >> 3) | (uint64_t)(prim == 0x80 || prim == 0x88) << 3 |
+                 (uint64_t)(obj_mv && T->omv) << 30 | (uint64_t)(xf[0x1026] == 0) << 31;
     if (auto it = pipelines.find(k); it != pipelines.end()) return it->second;
     nvrhi::GraphicsPipelineDesc d;
     static const nvrhi::PrimitiveType topo[6] = {nvrhi::PrimitiveType::TriangleList, nvrhi::PrimitiveType::TriangleStrip,
@@ -639,6 +685,11 @@ nvrhi::GraphicsPipelineHandle draw_pipe(Prog* p, uint8_t prim, bool tri, uint32_
     auto& ds = d.renderState.depthStencilState;
     ds.setDepthTestEnable(zm & 1).setDepthFunc(zf[zm >> 1 & 7]).setDepthWriteEnable((zm & 1) && (zm >> 4 & 1));
     if (!(zm & 1) && (zm >> 4 & 1)) ds.setDepthTestEnable(true).setDepthFunc(nvrhi::ComparisonFunc::Always).setDepthWriteEnable(false);
+    // R3 step 4: in the scene, an opaque perspective draw that writes depth writes its motion too (what
+    // is seen there); a full-screen ortho quad that writes depth must not hide that
+    bool mv_out = obj_mv && T->omv && p->fs_mv && !(cm & 1) && (zm & 1) && (zm >> 4 & 1) && xf[0x1026] == 0;
+    if (mv_out) d.setPixelShader(p->fs_mv);
+    d.renderState.blendState.targets[1].setColorWriteMask(mv_out ? nvrhi::ColorMask::Red | nvrhi::ColorMask::Green : nvrhi::ColorMask(0));
     auto& bt = d.renderState.blendState.targets[0];
     uint32_t mask = ((cm >> 3 & 1) ? 7u : 0u) | (((cm >> 4 & 1) && has_alpha) ? 8u : 0u);
     bt.setColorWriteMask((nvrhi::ColorMask)mask);
@@ -665,6 +716,7 @@ nvrhi::GraphicsPipelineHandle draw_pipe(Prog* p, uint8_t prim, bool tri, uint32_
         }
     }
     nvrhi::GraphicsPipelineHandle pp = dev->createGraphicsPipeline(d, T->fb);
+    if (!pp) rt_log("vulkan: a draw pipeline was not made (key %llx, motion %d)", (unsigned long long)k, (int)mv_out);
     pipelines.emplace(k, pp);
     return pp;
 }
@@ -768,6 +820,7 @@ void exec(const std::vector<uint8_t>& data) {
             uint16_t a = rd<uint16_t>(p), n = rd<uint16_t>(p);
             if (a + n > 0x1000 && a < XF_GX_END && std::memcmp(&xf[a], p, 4u * n)) prog_dirty = true;
             std::memcpy(&xf[a], p, 4u * n);
+            for (uint32_t r = a >> 2; r < 64 && r <= (a + n - 1u) >> 2; ++r) xf[XV_VALID + r] = 0;
             p += 4u * n;
             xf_dirty = true;
             break;
@@ -802,6 +855,17 @@ void exec(const std::vector<uint8_t>& data) {
         case VC_TEXEFB: { uint8_t m = rd<uint8_t>(p); map_src[m] = 1ull << 32 | rd<uint32_t>(p); set_dirty = true; break; }
         case VC_FRAME: break;
         case VC_DRAWDONE: gx_draw_done_reached(); break;
+        case VC_XFPREV: {                                  // R3 step 4: the previous value of what was just loaded
+            static const bool off = std::getenv("SWBF3_NO_PREVMTX") != nullptr;
+            uint16_t a = rd<uint16_t>(p), n = rd<uint16_t>(p);
+            if (!off && obj_mv && n && a + n <= 0x100) {
+                std::memcpy(&xf[XV_PREV + a], p, 4u * n);
+                for (uint32_t r = a >> 2; r <= (a + n - 1u) >> 2; ++r) xf[XV_VALID + r] = 1;
+                xf_dirty = true;
+            }
+            p += 4u * n;
+            break;
+        }
         default: rt_die("vulkan: bad record byte %02X", p[-1]);
         }
     }
@@ -831,6 +895,7 @@ SceneCam cam, cam_prev;
 bool cam_prev_ok = false;
 int scene_vw = EFB_W, scene_vh = EFB_H;               // the scene's viewport (EFB pixels): the upscaler's sizes
 float jit_x = 0, jit_y = 0;                           // this frame's jitter, scene pixels
+bool cam_words_set = false;                           // XV_REL / XV_PPROJ hold this scene's camera motion
 uint32_t jit_index = 0;
 int jit_phases = 8;
 uint64_t scene_count = 0;
@@ -860,10 +925,13 @@ void main() {
 // depth: sky) move with the rotation only.
 const char* MV_FS = R"(#version 450
 layout(set = 0, binding = 1) uniform texture2D dep_t;
+layout(set = 0, binding = 2) uniform texture2D omv_t;
 layout(set = 0, binding = 16) uniform sampler pt;
 layout(push_constant) uniform PC { vec4 cur; vec4 pz; vec4 prev; vec4 vp; vec4 zj; vec4 r0; vec4 r1; vec4 r2; } pc;
 layout(location = 0) out vec2 o;
 void main() {
+    vec2 dm = texelFetch(sampler2D(omv_t, pt), ivec2(gl_FragCoord.xy), 0).xy;
+    if (dm.x < 30000.0) { o = dm; return; }           // a draw's own motion (R3 step 4)
     vec2 pu = gl_FragCoord.xy - pc.zj.zw;
     float d = texelFetch(sampler2D(dep_t, pt), ivec2(gl_FragCoord.xy), 0).r;
     vec2 sg = sign(pc.vp.zw);
@@ -886,13 +954,15 @@ void main() {
 
 // kind 0: blit (colour mask in extra, depth always written); kind 1: motion vectors
 nvrhi::GraphicsPipelineHandle r3_pipe(int kind, nvrhi::IFramebuffer* fb, uint32_t extra) {
-    uint64_t k = (uint64_t)kind << 56 | (uint64_t)(uint32_t)fb->getFramebufferInfo().colorFormats[0] << 32 | extra;
+    uint64_t k = (uint64_t)kind << 56 | (uint64_t)fb->getFramebufferInfo().colorFormats.size() << 52 |
+                 (uint64_t)(uint32_t)fb->getFramebufferInfo().colorFormats[0] << 32 | extra;
     if (auto it = r3_pipes.find(k); it != r3_pipes.end()) return it->second;
     nvrhi::GraphicsPipelineDesc d;
     d.renderState.rasterState.setCullNone().setScissorEnable(false).setDepthClipEnable(true);
     if (kind == 0) {
         d.setVertexShader(fs_vs).setPixelShader(blit_fs).addBindingLayout(blit_layout);
         d.renderState.blendState.targets[0].setColorWriteMask((nvrhi::ColorMask)(extra & 15));
+        d.renderState.blendState.targets[1].setColorWriteMask(nvrhi::ColorMask(0));
         d.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(true).setDepthFunc(nvrhi::ComparisonFunc::Always);
     } else {
         d.setVertexShader(fs_vs).setPixelShader(mv_fs).addBindingLayout(mv_layout);
@@ -953,8 +1023,8 @@ void mv_pass(const double* rel, bool have_prev) {
     static nvrhi::FramebufferHandle fb;
     if (!set) {
         nvrhi::BindingSetDesc d;
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(1, scene_t.dep)).addItem(nvrhi::BindingSetItem::Sampler(0, point_sampler))
-            .addItem(nvrhi::BindingSetItem::PushConstants(0, 128));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(1, scene_t.dep)).addItem(nvrhi::BindingSetItem::Texture_SRV(2, scene_t.omv))
+            .addItem(nvrhi::BindingSetItem::Sampler(0, point_sampler)).addItem(nvrhi::BindingSetItem::PushConstants(0, 128));
         set = dev->createBindingSet(d, mv_layout);
         fb = dev->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(scene_t.mv));
     }
@@ -1039,6 +1109,7 @@ bool init(const std::string& want, uint32_t rw, uint32_t rh, uint32_t ow, uint32
     cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     cd.flags = FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE | (std::getenv("SWBF3_FSR_DEBUG") ? FFX_UPSCALE_ENABLE_DEBUG_CHECKING : 0u) |
                (std::getenv("SWBF3_FSR_DEBUG_VIEW") ? FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION : 0u);
+    if (const char* e = std::getenv("SWBF3_FSR_CFLAGS")) cd.flags = (uint32_t)std::strtoul(e, nullptr, 0);
     cd.maxRenderSize = {rw, rh};
     cd.maxUpscaleSize = {ow, oh};
     cd.fpMessage = message;
@@ -1117,7 +1188,7 @@ bool dispatch(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, bool reset, fl
     d.cameraFar = std::fabs(p4) > 1e-9f ? std::fabs(p5 / p4) : 1e6f;
     d.cameraFovAngleVertical = 2.0f * std::atan(1.0f / std::max(std::fabs(cam.p[2]), 1e-6f));
     d.viewSpaceToMetersFactor = 1.0f;
-    d.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
+    d.flags = std::getenv("SWBF3_FSR_DFLAGS") ? (uint32_t)std::strtoul(std::getenv("SWBF3_FSR_DFLAGS"), nullptr, 0) : FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
     if (std::getenv("SWBF3_FSR_DEBUG_VIEW")) d.flags |= FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW;
     ffxReturnCode_t r = Dispatch(&ctx, &d.header);
     cl->clearState();
@@ -1172,12 +1243,12 @@ void upscale_shaders() {
     blit_layout = dev->createBindingLayout(bl);
     nvrhi::BindingLayoutDesc ml;
     ml.setVisibility(nvrhi::ShaderType::Vertex | nvrhi::ShaderType::Pixel).setBindingOffsets(offs);
-    ml.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1)).addItem(nvrhi::BindingLayoutItem::Sampler(0))
+    ml.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1)).addItem(nvrhi::BindingLayoutItem::Texture_SRV(2)).addItem(nvrhi::BindingLayoutItem::Sampler(0))
         .addItem(nvrhi::BindingLayoutItem::PushConstants(0, 128));
     mv_layout = dev->createBindingLayout(ml);
 }
 
-constexpr uint32_t XF_HOST_JITTER = 0x1070;            // the jitter, EFB pixels (x, y): the renderer's own host words
+constexpr uint32_t XF_HOST_JITTER = XV_JIT;            // the jitter, EFB pixels (x, y): the renderer's own words
 void set_jitter(float x, float y) {
     static const bool flip = std::getenv("SWBF3_JITTER_FLIPY") != nullptr;
     float jx = x / SC, jy = (flip ? -y : y) / SC;
@@ -1191,6 +1262,10 @@ void begin_scene() {
     T = &scene_t;
     SC = scene_t.s;
     blit(out_t, scene_t, 15);                             // what is in the EFB so far, at the scene's scale
+    if (obj_mv) cl->clearTextureFloat(scene_t.omv, nvrhi::AllSubresources, nvrhi::Color(MV_NONE));
+    std::memcpy(&xf[XV_SC], &SC, 4);
+    cam_words_set = false;
+    xf_dirty = true;
     phase = Phase::scene;
     scene_events = 0;
     last_persp_event = 0;
@@ -1259,6 +1334,23 @@ void mv_dump(const double* rel) {
     if (FILE* f = std::fopen((std::string(opt.dump_dir) + name).c_str(), "wb")) { std::fwrite(raw.data(), 1, raw.size(), f); std::fclose(f); }
 }
 
+// SWBF3_MV_DUMP with draw motion: what the draws wrote (omv_N.rg16f, MV_NONE where none), and the
+// camera's motion alone for the same scene (cam_N.rg16f); that scene's upscaler then has camera motion only
+void mv_dump_draws(const double* rel, bool have_prev) {
+    static const int every = std::getenv("SWBF3_MV_DUMP") ? std::atoi(std::getenv("SWBF3_MV_DUMP")) : 0;
+    if (!obj_mv || !every || scene_count % (uint64_t)every || !opt.dump_dir || !have_prev) return;
+    int w = scene_t.w, h = scene_t.h;
+    char name[64];
+    std::vector<uint8_t> raw = read_texture(scene_t.omv, w, h, nvrhi::Format::RG16_FLOAT, 4);
+    std::snprintf(name, sizeof name, "/omv_%06llu.rg16f", (unsigned long long)scene_count);
+    if (FILE* f = std::fopen((std::string(opt.dump_dir) + name).c_str(), "wb")) { std::fwrite(raw.data(), 1, raw.size(), f); std::fclose(f); }
+    cl->clearTextureFloat(scene_t.omv, nvrhi::AllSubresources, nvrhi::Color(MV_NONE));
+    mv_pass(rel, have_prev);
+    raw = read_texture(scene_t.mv, w, h, nvrhi::Format::RG16_FLOAT, 4);
+    std::snprintf(name, sizeof name, "/cam_%06llu.rg16f", (unsigned long long)scene_count);
+    if (FILE* f = std::fopen((std::string(opt.dump_dir) + name).c_str(), "wb")) { std::fwrite(raw.data(), 1, raw.size(), f); std::fclose(f); }
+}
+
 void end_scene() {
     efb_resolve();
     ++scene_count;
@@ -1274,6 +1366,11 @@ void end_scene() {
         rt_log("r3: scene %llu: view %d prev %d history %d; cut at event %d of %d; move %.3f %.3f %.3f; jitter %.3f %.3f of %d",
                (unsigned long long)scene_count, cam.view_ok, cam_prev_ok, have_prev, scene_cut, scene_events,
                rel[3], rel[7], rel[11], jit_x, jit_y, jit_phases);
+    if (log && obj_mv && scene_count % 120 == 0)
+        rt_log("r3: draw motion words: scale %.3f, rel move %.3f %.3f %.3f diag %.4f %.4f %.4f, last projection %.3f %.3f %.3f %.3f, %d rows with previous matrices",
+               fx(XV_SC), fx(XV_REL + 3), fx(XV_REL + 7), fx(XV_REL + 11), fx(XV_REL), fx(XV_REL + 5), fx(XV_REL + 10),
+               fx(XV_PPROJ), fx(XV_PPROJ + 1), fx(XV_PPROJ + 2), fx(XV_PPROJ + 3), (int)std::count(&xf[XV_VALID], &xf[XV_VALID + 64], 1u));
+    mv_dump_draws(rel, have_prev);
     mv_pass(rel, have_prev);
     mv_dump(rel);
     bool done = false;
@@ -1325,6 +1422,18 @@ void scene_draw_hook(float wd, float ht, float vx, float vy, int sw, int sh) {
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 4; ++j) cam.view[i * 4 + j] = j < 3 ? fx(XF_HOST_VIEW + j * 4 + i) : fx(XF_HOST_VIEW + 12 + i);
         cam.view_ok = xf[XF_HOST_VIEW] || xf[XF_HOST_VIEW + 5] || xf[XF_HOST_VIEW + 10];
+        // the camera's motion, for the vertex shader's fallback; again whenever the view changes (the
+        // scene's first draws, the sky, come before this frame's view does)
+        static float words_view[12];
+        if (obj_mv && (!cam_words_set || std::memcmp(words_view, cam.view, sizeof words_view))) {
+            std::memcpy(words_view, cam.view, sizeof words_view);
+            double rel[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+            if (cam_prev_ok && cam.view_ok && cam_prev.view_ok) rel_view(cam_prev.view, cam.view, rel);
+            for (int i = 0; i < 12; ++i) { float f = (float)rel[i]; std::memcpy(&xf[XV_REL + i], &f, 4); }
+            std::memcpy(&xf[XV_PPROJ], cam_prev_ok ? cam_prev.p : cam.p, 16);
+            cam_words_set = true;
+            xf_dirty = true;
+        }
     }
 }
 
@@ -1332,6 +1441,8 @@ void scene_draw_hook(float wd, float ht, float vx, float vy, int sw, int sh) {
 void scene_copy_hook(bool xfb) {
     if (upscaler == Up::off) return;
     if (xfb) {
+        std::memset(&xf[XV_VALID], 0, 64 * 4);           // previous matrices are a frame's own
+        xf_dirty = true;
         if (phase == Phase::scene) end_scene();
         if (phase != Phase::out) scene_cut = last_persp_event;
         else cam_prev_ok = false;                         // a frame without a scene: no history after it
@@ -1612,13 +1723,18 @@ void make_target(Target& t, float s, bool uav, bool mv, const char* name) {
         .setDimension(msaa > 1 ? nvrhi::TextureDimension::Texture2DMS : nvrhi::TextureDimension::Texture2D)
         .enableAutomaticStateTracking(nvrhi::ResourceStates::DepthWrite);
     t.dep = dev->createTexture(dd);
-    t.fb = dev->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(t.draw).setDepthAttachment(t.dep));
+    nvrhi::FramebufferDesc fd;
+    fd.addColorAttachment(t.draw).setDepthAttachment(t.dep);
     if (mv) {
         nvrhi::TextureDesc vd = cd;
         vd.setFormat(nvrhi::Format::RG16_FLOAT).setIsUAV(false).setDebugName("motion").setClearValue(nvrhi::Color(0));
         t.mv = dev->createTexture(vd);
+        vd.setDebugName("draw motion").setClearValue(nvrhi::Color(MV_NONE));
+        t.omv = dev->createTexture(vd);
+        if (obj_mv) fd.addColorAttachment(t.omv);
         t.mv_fb = dev->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(t.mv).setDepthAttachment(t.dep));
     }
+    t.fb = dev->createFramebuffer(fd);
     rt_log("video: %s target %d x %d (x%.3g)", name, t.w, t.h, s);
 }
 
@@ -1631,6 +1747,7 @@ void setup() {
     }
     upscale_setup();                                  // may turn msaa off: temporal upscalers want aliased input
     if (msaa > 1) rt_log("video: %dx MSAA", msaa);
+    obj_mv = upscaler == Up::fsr && msaa == 1 && !std::getenv("SWBF3_NO_DRAWMV");
     make_target(out_t, (float)S, upscaler != Up::off, false, "efb");
     if (upscaler != Up::off) make_target(scene_t, scene_scale, false, true, "scene");
     T = &out_t;
@@ -1707,6 +1824,7 @@ void setup() {
         if (msaa > 1) cl->clearTextureFloat(t->col, nvrhi::AllSubresources, nvrhi::Color(0, 0, 0, 1));
         cl->clearDepthStencilTexture(t->dep, nvrhi::AllSubresources, true, 1.0f, false, 0);
         if (t->mv) cl->clearTextureFloat(t->mv, nvrhi::AllSubresources, nvrhi::Color(0));
+        if (t->omv) cl->clearTextureFloat(t->omv, nvrhi::AllSubresources, nvrhi::Color(MV_NONE));
     }
     upscale_shaders();
     make_swapchain();

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <atomic>
 #include <cmath>
+#include <unordered_map>
 
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang;
@@ -228,7 +229,118 @@ void view_to_fifo() {
     }
 }
 
+// R3 step 4: the previous frame's palette matrices, for per-object motion vectors. 803E2D30 loads
+// an item's matrices (palette entries of 0x54 bytes at ctx = *0x80941320; the second half at
+// +0x73800 that ctx+0x8F84C would pick is never used in play) with GXLoadPosMtxIndx (804A0D0C); the
+// item comes from 803E29F8, called inside it before each item's loads. The palette is allocated anew
+// each frame, so an index means nothing a frame later: a matrix is known by its item's identity (+0,
+// +4, +8 together: no two loads of a frame share it in a match; each alone does) and its place in the
+// item (base +0xE, or the skinned block +0x10). A frame is counted by GXCopyDisp. Before each load,
+// the previous frame's value of the same matrix goes into gx.cpp's mailbox (video.h XF_HOST_PREV), in
+// order with the commands, with a checksum of the current value: gx.cpp checks it against what the
+// load reads. A key two loads of one frame share is not trusted that frame or the next; a matrix that
+// moved over 300 units in eye space (a respawn) has no previous value.
+PPCFunc o_palset, o_palitem, o_ldpos, o_copydisp;
+uint32_t pal_copies = 0;
+int pal_depth = 0;
+uint32_t pal_item = 0;
+struct PalEntry { uint32_t cur[12], prev[12]; uint32_t fcur = 0, fprev = 0, ncur = 0; bool clash = false, clash_prev = false; };
+std::unordered_map<uint64_t, PalEntry> pal;
+uint32_t pal_frame = 1, pal_frame_copies = ~0u;
+struct PalStats { uint64_t loads, sent, clash, fresh, jump; } pal_st;
+const bool pal_off = std::getenv("SWBF3_NO_PALPREV") != nullptr;
+
+// SWBF3_PALLOG: how unique each candidate key is (loads whose key another load of the frame had with
+// another index), every 300 frames
+struct PalKeyStat { std::unordered_map<uint64_t, uint32_t> seen; uint64_t clash = 0; };
+PalKeyStat pal_ks[4];
+const bool pal_log = std::getenv("SWBF3_PALLOG") != nullptr;
+
+uint64_t pal_mix(uint64_t h, uint32_t v) { return (h ^ v) * 1099511628211ull; }
+
+void pal_load(uint32_t n) {
+    uint32_t ctx = ld32(0x80941320);
+    if (!ctx || !pal_item) return;
+    if (pal_copies != pal_frame_copies) {                    // a frame since the last load (GXCopyDisp)
+        pal_frame_copies = pal_copies;
+        ++pal_frame;
+        if (pal_log && pal_frame % 300 == 0) {
+            rt_log("palprev %u: %llu loads, %llu with a previous value, %llu shared keys, %llu new, %llu jumps; "
+                   "keys' clashes: +0 %llu, +4 %llu, +8 %llu, +0+4+8 %llu; %zu entries",
+                   pal_frame, (unsigned long long)pal_st.loads, (unsigned long long)pal_st.sent, (unsigned long long)pal_st.clash,
+                   (unsigned long long)pal_st.fresh, (unsigned long long)pal_st.jump, (unsigned long long)pal_ks[0].clash,
+                   (unsigned long long)pal_ks[1].clash, (unsigned long long)pal_ks[2].clash, (unsigned long long)pal_ks[3].clash,
+                   pal.size());
+            pal_st = PalStats{};
+            for (auto& k : pal_ks) k.clash = 0;
+        }
+        for (auto& k : pal_ks) k.seen.clear();
+        if (pal_frame % 64 == 0)                             // entries not seen for a while
+            for (auto it = pal.begin(); it != pal.end();) it = pal_frame - it->second.fcur > 8 ? pal.erase(it) : std::next(it);
+    }
+    uint32_t it = pal_item, base = ld16(it + 0xE), bl = ld16(it + 0x10);
+    uint32_t off = (bl != 0xFFFF && n >= bl && (bl > base || n < base)) ? 0x10000 | ((n - bl) & 0xFFFF) : (n - base) & 0xFFFF;
+    uint32_t i0 = ld32(it), i4 = ld32(it + 4), i8 = ld32(it + 8);
+    uint64_t key = pal_mix(pal_mix(pal_mix(pal_mix(1469598103934665603ull, i0), i4), i8), off);
+    if (pal_log) {
+        uint64_t ks[4] = {(uint64_t)i0 << 20 ^ off, (uint64_t)i4 << 20 ^ off, (uint64_t)i8 << 20 ^ off, key};
+        for (int k = 0; k < 4; ++k) {
+            auto [e, fresh] = pal_ks[k].seen.emplace(ks[k], n);
+            if (!fresh && e->second != n) ++pal_ks[k].clash;
+        }
+    }
+    ++pal_st.loads;
+    uint32_t a = ctx + n * 0x54, w[12];
+    for (int i = 0; i < 12; ++i) w[i] = ld32(a + 4 * i);
+    PalEntry& e = pal[key];
+    if (e.fcur != pal_frame) {
+        if (e.fcur) {
+            std::memcpy(e.prev, e.cur, sizeof e.cur);
+            e.fprev = e.fcur;
+            e.clash_prev = e.clash;
+        }
+        std::memcpy(e.cur, w, sizeof w);
+        e.fcur = pal_frame;
+        e.ncur = n;
+        e.clash = false;
+    } else if (e.ncur != n) {
+        e.clash = true;
+    }
+    if (e.clash || e.clash_prev) { ++pal_st.clash; return; }
+    if (e.fprev != pal_frame - 1) { ++pal_st.fresh; return; }
+    float t[6];
+    for (int i = 0; i < 3; ++i) { std::memcpy(&t[i], &w[4 * i + 3], 4); std::memcpy(&t[3 + i], &e.prev[4 * i + 3], 4); }
+    if (std::fabs(t[0] - t[3]) + std::fabs(t[1] - t[4]) + std::fabs(t[2] - t[5]) > 300.0f) { ++pal_st.jump; return; }
+    ++pal_st.sent;
+    ppc_mmio_write(0xCC008000, 0x10, 1);
+    ppc_mmio_write(0xCC008000, 13u << 16 | XF_HOST_PREV, 4);
+    ppc_mmio_write(0xCC008000, n, 4);
+    for (int i = 0; i < 12; ++i) ppc_mmio_write(0xCC008000, e.prev[i], 4);
+    ppc_mmio_write(0xCC008000, xf_prev_sum(w, 12), 4);
+}
+
 void install() {
+    if (!std::getenv("SWBF3_NO_VIEW") && !pal_off) {
+        o_palset = rt_override(0x803E2D30, "an item's palette matrices (+ their previous values into the FIFO, R3)", [](PPCContext& c) {
+            ++pal_depth;
+            pal_item = 0;
+            o_palset(c);
+            --pal_depth;
+            pal_item = 0;
+        });
+        o_palitem = rt_override(0x803E29F8, "a draw item by index (R3: which item 803E2D30 loads)", [](PPCContext& c) {
+            o_palitem(c);
+            if (pal_depth) pal_item = c.r[3];
+        });
+        o_copydisp = rt_override(0x8049E0B0, "GXCopyDisp (R3: a frame's end, for the previous matrices)", [](PPCContext& c) {
+            ++pal_copies;
+            o_copydisp(c);
+        });
+        o_ldpos = rt_override(0x804A0D0C, "GXLoadPosMtxIndx (R3: the matrix's previous value first)", [](PPCContext& c) {
+            if (pal_depth) pal_load(c.r[3] & 0xFFFF);
+            o_ldpos(c);
+        });
+    }
     if (!std::getenv("SWBF3_NO_VIEW"))
         o_view = rt_override(0x803E2678, "the pass's view (+ into the FIFO for the renderer)", [](PPCContext& c) {
             o_view(c);
