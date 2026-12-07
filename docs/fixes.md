@@ -239,9 +239,9 @@ former.  A block from the older set against the newer overlay loads bf1_end1 and
 | bf1_kam1 | pass, 18,238 frames | space 5 | |
 | bf1_rhn2 | pass, 15,977 frames | space 5 | attempt 1 stalled before the map load; retry passed |
 | bf2_dag1 | pass, 16,698 frames | space 5 | |
-| bf2_pol1 | pass, 13,443 frames | space 5 | attempt 1 stalled; retry passed |
+| bf2_pol1 | pass, 13,443 frames | space 5 | attempt 1 stalled before the map load; retry passed |
 | bf1_tat1 | pass, 16,210 frames | team 5 | one host GPU-watchdog recovery before the map load, survived |
-| bf2_fel1 | pass, 10,389 frames | — | attempt 1 stalled; retry passed |
+| bf2_fel1 | pass, 10,389 frames | — | attempt 1 stalled before the map load; retry passed |
 
 In the earlier lane's A/B (commit `f0bb6bd`; no log kept in `run_xb`), `--override 80046B0C=off` crashed
 bf1_tat1 at match start (`guest read at 0000019A`); the guarded run above passes.  bf2_pol1 also needs the
@@ -258,8 +258,16 @@ cd /c/Users/Support/Downloads/SWBF3_work/recomp_l4
 RUN=/c/Users/Support/Downloads/SWBF3_work/recomp_fixes/run_xb \
 EXE=/c/Users/Support/Downloads/SWBF3_work/recomp_fixes/build/cmake-gcc/wiiboot.exe \
 SYMBOLS=/c/Users/Support/Downloads/SWBF3_work/recomp_fixes/build/recomp/symbols.tsv \
+OVERRIDES=/c/Users/Support/Downloads/SWBF3_work/recomp_fixes/config/overrides.txt \
 XB_PACKS=/c/Users/Support/Downloads/SWBF3_mods/xbenjames \
 tools/convmap.sh bf1_end1 345 2
+```
+
+All seven at once (export the same RUN/EXE/SYMBOLS/OVERRIDES/XB_PACKS first; one at a time
+internally, with a lock):
+
+```sh
+tools/convmap_all.sh 345 2
 ```
 
 ## Bot-probe follow-ups

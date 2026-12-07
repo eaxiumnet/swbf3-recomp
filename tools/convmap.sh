@@ -39,6 +39,8 @@ OVERRIDES=${OVERRIDES:-$REPO/config/overrides.txt}
 DATA=${DATA:-/c/Games/SWBF3_0112/DATA}
 : "${XB_PACKS:?set XB_PACKS to the folder holding the Addon-*.zip files of the map pack}"
 [ -d "$RUN" ] || { echo "convmap: RUN is not a directory: $RUN"; exit 1; }
+[ -x "$EXE" ] || { echo "convmap: EXE is not executable: $EXE"; exit 1; }
+[ -f "$SYMBOLS" ] || { echo "convmap: SYMBOLS not found: $SYMBOLS"; exit 1; }
 OUT=$RUN/convmap_$MAP
 P="@-0.95,-0.95"          # the pointer parked off the menus
 H="@-0.27,-0.42"          # Hoth in the Instant Action planet list (tools/bench.sh)
@@ -48,7 +50,7 @@ SCRIPT="10:A+B$P:0.4;14:A$P:0.2;18:A$P:0.2;21:DOWN$P:0.15;22:DOWN$P:0.15;23:A$P:
 t=100
 while [ "$t" -le "$SECS" ]; do SCRIPT="$SCRIPT;$t:A$P:0.2"; t=$((t + 10)); done
 export SWBF3_SCRIPT="$SCRIPT"
-mkdir -p "$OUT"
+mkdir -p "$OUT" || { echo "convmap: cannot create $OUT"; exit 1; }
 LOCK=$RUN/.convmap.lock
 mkdir "$LOCK" 2>/dev/null ||
     { echo "convmap: another run holds $LOCK (remove it only if no wiiboot is running)"; exit 1; }
@@ -56,11 +58,15 @@ trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 { ls "$RUN/extract/overlay/files/assets/bf/terrain_wi_v44/bg/$MAP" >/dev/null 2>&1 ||
   ls "$RUN/extract/overlay/files/assets/bf/ob_wi_v194/bg/$MAP" >/dev/null 2>&1; } ||
     { echo "convmap: $MAP's files are not in $RUN/extract/overlay (build the mod fully first)"; exit 1; }
+rm -rf "$OUT/levelselect" || { echo "convmap: cannot clear $OUT/levelselect"; exit 1; }
 XB_SWAP="hoth=$MAP" py -3 -I "$REPO/mods/15-xbenjames-maps/build.py" --data "$DATA" \
     --out "$OUT/levelselect" --levelselect-only > "$OUT/build.log" 2>&1
 [ -f "$OUT/levelselect/data/bf/levelselect.res" ] ||
     { echo "convmap: levelselect build failed ($OUT/build.log)"; exit 1; }
-cp "$OUT/levelselect/data/bf/levelselect.res" "$RUN/extract/overlay/files/data/bf/levelselect.res"
+grep -q "not found, using" "$OUT/build.log" &&
+    { echo "convmap: XB_PACKS is not the newest set; build.py fell back (see $OUT/build.log)"; exit 1; }
+cp "$OUT/levelselect/data/bf/levelselect.res" "$RUN/extract/overlay/files/data/bf/levelselect.res" ||
+    { echo "convmap: cannot install levelselect.res into $RUN/extract/overlay"; exit 1; }
 cd "$RUN" || exit 1
 attempt=1
 while [ "$attempt" -le "$ATTEMPTS" ]; do
