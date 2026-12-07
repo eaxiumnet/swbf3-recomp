@@ -16,7 +16,7 @@ MAGIC = 0x4C525753
 # RlAction.buttons
 B_FIRE, B_ALTFIRE, B_JUMP, B_CROUCH, B_SPRINT, B_MELEE, B_USE, B_ZOOM, B_RELOAD = (1 << i for i in range(9))
 # RlSoldier.flags
-F_ALIVE, F_LOCAL, F_AI, F_AGENT, F_POS = 1, 2, 4, 8, 16
+F_ALIVE, F_LOCAL, F_AI, F_AGENT, F_POS, F_ONFOOT = 1, 2, 4, 8, 16, 32
 SLOT_NONE, SLOT_LOCAL = -1, -2
 WII_A = 0x0800
 

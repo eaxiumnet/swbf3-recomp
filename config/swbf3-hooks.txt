@@ -43,3 +43,6 @@ MIXInit                      # A1: its table is sized for the voice count
 803CBF84   # engineTick part
 803DA4F4   # engineTick part
 803A94B8   # engineTick part (input)
+8011AA10   # bf_client_prop::vf10 (its tick): every soldier body, players' and bots' (RL census)
+803F2110   # hwWaitGpuPosition: the frame-end wait (fast mode: its spin skips guest time to the next event)
+803EFDB8   # hwGetTimeSeconds: polled by that spin

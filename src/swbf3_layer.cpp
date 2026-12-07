@@ -15,7 +15,9 @@ void rl_frame(PPCContext& c);   // src/swbf3_rl.cpp: the RL bridge (docs/rlgym.m
 void rl_install();
 
 namespace {
-PPCFunc o_path_to_entry, o_reloc, o_read, o_hang;
+std::atomic<uint32_t> g_polls{0};      // inputHW_PollControllers calls: game frames (SWBF3_SCRIPT_FRAMES)
+PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_gpwait, o_gettime;
+thread_local bool t_in_gpwait = false;   // inside hwWaitGpuPosition (fast mode)
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
 
 // SWBF3_GPWATCH=1: every 5 s, the engine's GP-position bookkeeping (803F1C74,
@@ -59,7 +61,12 @@ void script_main(std::string s) {
         {"2", 0x0100}, {"1", 0x0200}, {"B", 0x0400}, {"A", 0x0800}, {"MINUS", 0x1000},
         {"Z", 0x2000}, {"C", 0x4000}, {"HOME", 0x8000}};
     // on guest time (os_guest_seconds): the same walk in fast mode
-    auto until = [](double t) { while (os_guest_seconds() < t) std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
+    // SWBF3_SCRIPT_FRAMES=1 (the RL harness): T counts game frames (60 a second, inputHW_PollControllers
+    // calls), so a stall of the game thread (a profile load, say) delays the walk instead of desyncing it
+    static const bool frames = std::getenv("SWBF3_SCRIPT_FRAMES") != nullptr;
+    auto until = [](double t) {
+        while (frames ? g_polls.load() < (uint32_t)(t * 60) : os_guest_seconds() < t) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
     size_t pos = 0;
     while (pos < s.size()) {
         size_t end = s.find(';', pos);
@@ -210,6 +217,7 @@ void pad_main() {
 void install() {
     rl_install();
     o_poll = rt_override(0x80468248, "inputHW_PollControllers (+ PC motion pulses)", [](PPCContext& c) {
+        ++g_polls;
         rl_frame(c);                     // once a frame on the game thread: the RL bridge
         // a pulse holds for kHold polls: about 100 ms, as long as a real flick reads
         static uint32_t age[32];
@@ -288,10 +296,25 @@ void install() {
     // that spin lets guest time jump to the next device event, as the idle loop does.
     // (only while the wait is short: a wait that is not a frame end, say a level load's, keeps real
     // time, so that skipping never trips the hang check's 0.5 s)
+    // The spin polls hwGetTimeSeconds; marked by an override of hwWaitGpuPosition, each poll there lets the
+    // fast clock jump (hwGpuHangCheck below is called only once a wait grows long).
+    o_gpwait = rt_override(0x803F2110, "hwWaitGpuPosition (fast clock)", [](PPCContext& c) {
+        t_in_gpwait = true;
+        o_gpwait(c);
+        t_in_gpwait = false;
+    });
+    o_gettime = rt_override(0x803EFDB8, "hwGetTimeSeconds (fast clock)", [](PPCContext& c) {
+        if (t_in_gpwait) os_guest_spin_wait();
+        o_gettime(c);
+    });
     if (!std::getenv("SWBF3_GPWATCH"))
         o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {
             if (std::getenv("SWBF3_HANGLOG")) { static int n = 0; if (n++ % 500 == 0) rt_log("hang check: waited %f", c.f[1]); }
             if (c.f[1] < 0.05) os_guest_spin_wait();
+            // headless (--no-video) runs have no GPU to hang: a long frame-end wait there is the host
+            // (a stalled agent, a loaded machine), so it never takes the GX reset and crash screen
+            static const bool headless = std::getenv("SWBF3_RL") != nullptr;
+            if (headless) c.f[1] = 0;
             o_hang(c);
         });
     if (std::getenv("SWBF3_GPWATCH")) {

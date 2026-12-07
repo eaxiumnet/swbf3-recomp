@@ -13,16 +13,17 @@ WORK = REPO.parent
 BASE = Path(os.environ.get('BF3RL_BASE') or WORK / 'recomp' / 'run')
 OUT = Path(os.environ.get('BF3RL_OUT') or WORK / 'rl_runs')
 EXE = Path(os.environ.get('BF3RL_EXE') or REPO / 'build' / 'cmake-gcc' / 'wiiboot.exe')
+SYMBOLS = REPO / 'build' / 'recomp' / 'symbols.tsv'
 MINGW = r'C:\ProgramData\mingw64\mingw64\bin'
 
 # Boot -> title (A+B) -> profile A -> Play -> Arcade -> Instant Action -> Tatooine, Conquest, the defaults of
-# each panel, Full Battlefront -> the faction screen's A presses (tools/autotest/bf3auto.py's TATOOINE walk, perf
-# lane). Times are guest seconds (SWBF3_SCRIPT runs on guest time with SWBF3_RL). The pointer is parked in a
-# corner so no menu entry is hovered.
+# each panel, Full Battlefront -> PROCEED (tools/autotest/bf3auto.py's TATOOINE walk, perf lane). Times count game
+# frames / 60 (SWBF3_SCRIPT_FRAMES=1), so a stalled game thread delays the walk instead of desyncing it. The
+# faction and spawn screens after the load are pressed by the env (env.py) once the match is up. The pointer is
+# parked in a corner so no menu entry is hovered.
 P = '@-0.95,-0.95'
 _MENU = [(10, 'A+B'), (14, 'A'), (18, 'A'), (21, 'DOWN'), (22, 'DOWN'), (23, 'A'), (26, 'DOWN'), (27, 'A')]
-_TATOOINE = [(37, 'DOWN'), (39, 'A'), (45, 'A'), (51, 'A'), (57, 'DOWN'), (58, 'A'), (62, 'A'),
-             (130, 'A'), (136, 'A'), (142, 'A'), (148, 'A')]
+_TATOOINE = [(37, 'DOWN'), (39, 'A'), (45, 'A'), (51, 'A'), (57, 'DOWN'), (58, 'A'), (62, 'A')]
 TATOOINE = ';'.join(f'{t}:{b}{P}' for t, b in _MENU + _TATOOINE)
 
 
@@ -43,13 +44,24 @@ def make_run_dir(name, base=BASE, out=OUT):
     return d
 
 
+def stage_exe(exe, d):
+    """A copy of the exe (and SDL3.dll) in the run folder: the build can relink while runs go on."""
+    exe = Path(exe).resolve()
+    shutil.copy2(exe, d / exe.name)
+    if (exe.parent / 'SDL3.dll').exists():
+        shutil.copy2(exe.parent / 'SDL3.dll', d / 'SDL3.dll')
+    return d / exe.name
+
+
 class Proc:
     """wiiboot in a run folder; its output timestamped (wall seconds) into log.txt; kill() ends only this PID."""
 
     def __init__(self, run_dir, exe=EXE, script=TATOOINE, env=None, args=(), video=False, audio=False,
                  quit_after=0):
         self.dir = Path(run_dir)
-        a = [str(Path(exe).resolve()), 'extract', '--nand', 'nand', '--fonts', 'fonts', '--keys', 'keys.txt']
+        a = [str(stage_exe(exe, self.dir)), 'extract', '--nand', 'nand', '--fonts', 'fonts', '--keys', 'keys.txt']
+        if SYMBOLS.exists():
+            a += ['--symbols', str(SYMBOLS)]             # names in logs (generated locally, never committed)
         if not video:
             a.append('--no-video')
         if not audio:
@@ -60,6 +72,7 @@ class Proc:
         e = dict(os.environ, **(env or {}))
         if script:
             e['SWBF3_SCRIPT'] = script
+            e.setdefault('SWBF3_SCRIPT_FRAMES', '1')
         e['PATH'] = MINGW + ';' + e['PATH']
         (self.dir / 'cmd.txt').write_text(' '.join(a) + '\n' + '\n'.join(f'{k}={v}' for k, v in (env or {}).items()) + '\n')
         self.log = open(self.dir / 'log.txt', 'w', buffering=1, encoding='utf-8')

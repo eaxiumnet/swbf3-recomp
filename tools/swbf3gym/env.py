@@ -34,7 +34,32 @@ class Swbf3Env(gym.Env):
         self.timing = {}
 
     # ---- process -----------------------------------------------------------------------------
-    def boot(self):
+    def boot(self, attempts=3):
+        """Hard reset. A boot that freezes (docs/rlgym.md: about 1 in 6 under load, in the AX interrupt or the
+        OS reschedule) is killed and started again."""
+        for k in range(attempts):
+            try:
+                return self._boot_once()
+            except RuntimeError as e:
+                self.timing['boot_failures'] = self.timing.get('boot_failures', 0) + 1
+                print(f'swbf3gym: {self.name}: {e}; retrying' if k + 1 < attempts else f'swbf3gym: {e}', flush=True)
+                if self.proc is not None:
+                    self.proc.kill()
+                    self.proc = None
+                if self.br is not None:
+                    self.br.close()
+                    self.br = None
+        raise RuntimeError(f'{self.name}: no match after {attempts} boots')
+
+    def _frozen(self):
+        """True once the game's frame counter has not moved for 30 wall seconds."""
+        state = self.__dict__.setdefault('_fz', {})
+        f, now = self.br.sh.frame, time.monotonic()
+        if state.get('f') != f:
+            state['f'], state['t'] = f, now
+        return now - state['t'] > 30
+
+    def _boot_once(self):
         t0 = time.monotonic()
         self.br = B.Bridge(self.name)
         self.br.configure(lockstep=False, frame_skip=self.frame_skip, fast=False)   # menus at real time
@@ -44,10 +69,20 @@ class Swbf3Env(gym.Env):
         d = launch.make_run_dir(self.name)
         self.proc = launch.Proc(d, exe=self.exe, script=self.script, env=env)
         end = t0 + self.boot_timeout
-        while not (self.br.ready() and self.br.sh.match and self._local_spawned()):
-            if time.monotonic() > end or not self.proc.alive():
-                raise RuntimeError(f'boot failed (alive={self.proc.alive()}); see {d / "log.txt"}')
-            time.sleep(0.25)
+        # the scripted walk ends at PROCEED; the level loads, then the faction / class / spawn screens take A
+        while not self.proc.wait_line(r'Loading detail geom:bg/(?!frontend)', 2):
+            if time.monotonic() > end or not self.proc.alive() or self._frozen():
+                raise RuntimeError(f'boot failed: no level load (alive={self.proc.alive()}); see {d / "log.txt"}')
+        self.timing['boot_to_level_s'] = time.monotonic() - t0
+        a, k = self.br.sh.act[0], 0
+        a.slot = B.SLOT_NONE
+        while not (self.br.ready() and self._local_spawned()):
+            if time.monotonic() > end or not self.proc.alive() or self._frozen():
+                raise RuntimeError(f'boot failed: no spawn (alive={self.proc.alive()}); see {d / "log.txt"}')
+            a.wii_buttons = B.WII_A if k % 2 == 0 else 0
+            k += 1
+            time.sleep(0.5)
+        a.wii_buttons = 0
         self.br.check()
         self.timing['boot_to_spawn_s'] = time.monotonic() - t0
         self.timing['boot_guest_s'] = self.br.sh.guest_time
@@ -56,7 +91,7 @@ class Swbf3Env(gym.Env):
 
     def _local_spawned(self):
         u = self.br.local()
-        return u is not None and (u.flags & B.F_POS) and (u.flags & B.F_ALIVE) and any(abs(x) > 1e-3 for x in u.pos)
+        return u is not None and (u.flags & B.F_POS) and (u.flags & B.F_ONFOOT) and (u.flags & B.F_ALIVE)
 
     def _advance(self):
         """Hand the pending action to the game and wait for the next observation."""
