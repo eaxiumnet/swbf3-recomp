@@ -39,6 +39,27 @@ index b8eb4c1..9823207 100644
          SamplerDesc& setMinFilter(bool enable) { minFilter = enable; return *this; }
          SamplerDesc& setMagFilter(bool enable) { magFilter = enable; return *this; }
          SamplerDesc& setMipFilter(bool enable) { mipFilter = enable; return *this; }
+diff --git a/include/nvrhi/vulkan.h b/include/nvrhi/vulkan.h
+index 5d47552..9d4b888 100644
+--- a/include/nvrhi/vulkan.h
++++ b/include/nvrhi/vulkan.h
+@@ -83,9 +83,16 @@ namespace nvrhi::vulkan
+         bool logBufferLifetime = false;
+ 
+         std::string vulkanLibraryName; // if empty, use default
++
++        // what vkGetPipelineCacheData gave a previous run: the pipeline cache starts with it (ignored by the
++        // driver when it does not match)
++        const void* pipelineCacheData = nullptr;
++        size_t pipelineCacheSize = 0;
+     };
+ 
+     NVRHI_API DeviceHandle createDevice(const DeviceDesc& desc);
++    // the device's pipeline cache, for vkGetPipelineCacheData
++    NVRHI_API VkPipelineCache getPipelineCache(nvrhi::IDevice* device);
+    
+     NVRHI_API VkFormat convertFormat(nvrhi::Format format);
+ 
 diff --git a/src/d3d12/d3d12-device.cpp b/src/d3d12/d3d12-device.cpp
 index 3c85cb0..958f0fa 100644
 --- a/src/d3d12/d3d12-device.cpp
@@ -54,6 +75,42 @@ index 3c85cb0..958f0fa 100644
      }
      
      void Sampler::createDescriptor(size_t descriptor) const
+diff --git a/src/vulkan/vulkan-backend.h b/src/vulkan/vulkan-backend.h
+index 16e26f2..c7f7e67 100644
+--- a/src/vulkan/vulkan-backend.h
++++ b/src/vulkan/vulkan-backend.h
+@@ -1096,6 +1096,7 @@ namespace nvrhi::vulkan
+     class Device : public RefCounter<nvrhi::vulkan::IDevice>
+     {
+     public:
++        VkPipelineCache getPipelineCache() const { return m_Context.pipelineCache; }
+         // Internal backend methods
+ 
+         Device(const DeviceDesc& desc);
+diff --git a/src/vulkan/vulkan-device.cpp b/src/vulkan/vulkan-device.cpp
+index 46005de..08c4ac6 100644
+--- a/src/vulkan/vulkan-device.cpp
++++ b/src/vulkan/vulkan-device.cpp
+@@ -50,6 +50,11 @@ namespace nvrhi::vulkan
+         return DeviceHandle::Create(device);
+     }
+         
++    VkPipelineCache getPipelineCache(nvrhi::IDevice* device)
++    {
++        return static_cast<Device*>(static_cast<nvrhi::vulkan::IDevice*>(device))->getPipelineCache();
++    }
++
+     Device::Device(const DeviceDesc& desc)
+         : m_Context(desc.instance, desc.physicalDevice, desc.device, reinterpret_cast<vk::AllocationCallbacks*>(desc.allocationCallbacks))
+         , m_Allocator(m_Context)
+@@ -261,6 +266,7 @@ namespace nvrhi::vulkan
+         }
+ #endif
+         auto pipelineInfo = vk::PipelineCacheCreateInfo();
++        pipelineInfo.setInitialDataSize(desc.pipelineCacheSize).setPInitialData(desc.pipelineCacheData);
+         vk::Result res = m_Context.device.createPipelineCache(&pipelineInfo,
+             m_Context.allocationCallbacks,
+             &m_Context.pipelineCache);
 diff --git a/src/vulkan/vulkan-graphics.cpp b/src/vulkan/vulkan-graphics.cpp
 index 2ef4512..ea97498 100644
 --- a/src/vulkan/vulkan-graphics.cpp

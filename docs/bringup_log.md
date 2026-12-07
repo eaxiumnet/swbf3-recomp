@@ -303,6 +303,23 @@ presenting, no disc reads after "Loading detail geom"); not caught with
 logs yet (4 runs with `SWBF3_DVDLOG`/`SWBF3_GPWATCH` all loaded).
 `WIIKIT_NOFOCUS=1` opens the window without taking focus (scripted runs).
 
+### MEM1 headroom (follow-up)
+
+The fixes lane saw MEM1's hardware heap (80B70300) almost empty (about 450 B
+free) and `hwAlloc` (803F0E98) refusing 8 KB about 20 times per run. That is by
+design, not a leak:
+
+- The heap is the MEM1 arena remainder after a 512 KB carve, created by
+  803F2654. The engine fills it first because MEM1 is the fast pool.
+- When it refuses an allocation, 803F0E68/803F0E98 retry in the root heap in
+  MEM2, so the refusals are not failures.
+
+Making the MEM1 heap larger would only move the point where it fills. The
+`CAnimTree::Load` null seen on Tatooine is the root heap (MEM2) running dry,
+the B13 failure. It needs a build with the 256 MiB MEM2 (7fbd44d) and the FST
+in MEM2 (3bbee5d). If it shows up again on such a build, run with
+`SWBF3_MEMLOG=1` to see which heap refused.
+
 ## P2 (engine plan): native disc reads
 
 The engine reads the disc through its own thin layer (803EFE5C..803F0CD8):

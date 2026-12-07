@@ -21,12 +21,17 @@ MIXInit                      # A1: its table is sized for the voice count
 80468248   # inputHW_PollControllers: wraps the poll for those
 8046AF8C   # inputHW_MotionQueryB: Nunchuk rolls from PC actions
 803AAE2C   # inputButtonPressed: SWBF3_INPUTLOG
+803E2678   # the pass's view: also put into the FIFO for the renderer (R3 motion vectors, src/swbf3_layer.cpp)
+803E2D30   # an item's palette matrices: their previous values into the FIFO first (R3 per-object motion vectors)
+803E29F8   # a draw item by index: which item 803E2D30 loads (R3)
+804A0D0C   # GXLoadPosMtxIndx: the matrix's previous value into the FIFO first (R3)
+GXCopyDisp                   # a frame's end: the previous matrices' frame count (R3, src/swbf3_layer.cpp)
 803A3134   # memAlloc's allocator: log a failed allocation (src/swbf3_layer.cpp)
 804B188C   # MEMAllocFromExpHeapEx: the same
 80485634   # OSSetPeriodicAlarm: the Remote speaker alarm is never armed; SWBF3_ALARMLOG
 80463AC8   # the Remote speaker alarm handler: a no-op (src/swbf3_layer.cpp)
 8014FC04   # melee_component_bf::vf43: W8, the hero moves relative to facing (src/swbf3_layer.cpp)
-8030676C   # GetButtonNumFromRuleName: the hero prompt's glyph (src/swbf3_layer.cpp)
+803067F8   # hint glyph writer: the hero prompt's glyph (src/swbf3_layer.cpp)
 804A3CBC   # DVDReadPrio: P2 native disc read (src/swbf3_layer.cpp)
 803F0A70   # hwStreamReadAsync: P2 native stream read
 8005942C                     # AIGroupBF::sub_8005942C: route-chain copy; bounded (docs/fixes.md #1)

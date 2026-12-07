@@ -252,7 +252,7 @@ index 356b1e4..c3d7245 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..2a311f3 100644
+index f3b4379..fef7d5a 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
 @@ -21,6 +21,7 @@
@@ -263,7 +263,18 @@ index f3b4379..2a311f3 100644
  #include "rt.h"
  #include <atomic>
  #include <chrono>
-@@ -96,7 +97,8 @@ bool bp_reached() { return bp_enabled() && gp_rptr() == bp_addr(); }
+@@ -42,7 +43,9 @@ uint16_t cp_reg16[0x40];                           // CP MMIO, 0xCC000000
+ uint16_t pe_ctrl, pe_token;                        // PE MMIO: interrupt control, token
+ uint32_t cp[0x100];                                // CP internal registers (VCD, VAT, arrays)
+ uint32_t bp[0x100];
+-uint32_t xf[0x1058];
++// 0x1058-0x107F: no GX register; a port's host data injected into the FIFO as
++// XF loads (XF_HOST in video.h), recorded as any XF load
++uint32_t xf[XF_HOST_END];
+ uint32_t bp_mask = 0xFFFFFF;
+ std::vector<uint8_t> stream;                       // bytes not yet parsed
+ bool desync = false;
+@@ -96,7 +99,8 @@ bool bp_reached() { return bp_enabled() && gp_rptr() == bp_addr(); }
  uint32_t held_bytes() { return (uint32_t)held.size() * 32; }
  uint32_t cp_hiwater() { return (uint32_t)(cp_reg16[0x15] & 0x3FFF) << 16 | cp_reg16[0x14]; }
  uint32_t cp_lowater() { return (uint32_t)(cp_reg16[0x17] & 0x3FFF) << 16 | cp_reg16[0x16]; }
@@ -273,7 +284,7 @@ index f3b4379..2a311f3 100644
  bool cp_underflow() { return held_bytes() < cp_lowater(); }
  
  uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
-@@ -109,7 +111,7 @@ void warn_once(const char* what, uint32_t v) {
+@@ -109,7 +113,7 @@ void warn_once(const char* what, uint32_t v) {
  
  // guest physical range [a, a + n) is in MEM1 or MEM2
  bool mem_ok(uint32_t a, size_t n) {
@@ -282,7 +293,7 @@ index f3b4379..2a311f3 100644
  }
  
  // ---- the record ------------------------------------------------------------------------------
-@@ -142,6 +144,19 @@ void flush(bool force) {
+@@ -142,6 +146,19 @@ void flush(bool force) {
  uint64_t hash_mem(const uint8_t* p, size_t n) {
      uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
      size_t i = 0;
@@ -302,7 +313,7 @@ index f3b4379..2a311f3 100644
      for (; i + 8 <= n; i += 8) {
          uint64_t w;
          std::memcpy(&w, p + i, 8);
-@@ -387,46 +402,117 @@ const uint8_t* fetch(uint32_t mode, int arr, int size, const uint8_t*& p, uint32
+@@ -387,46 +404,117 @@ const uint8_t* fetch(uint32_t mode, int arr, int size, const uint8_t*& p, uint32
      return host(virt(cp[0xA0 + arr] + idx * cp[0xB0 + arr] + sub));
  }
  
@@ -454,7 +465,58 @@ index f3b4379..2a311f3 100644
  }
  
  // ---- BP ----------------------------------------------------------------------------------------
-@@ -556,8 +642,8 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+@@ -484,9 +572,22 @@ void bp_write(uint32_t v) {
+     if (reg == 0x52) { ++st.copies; efb_copy(bp[reg]); }
+ }
+ 
++// the port's previous-frame mailbox (video.h XF_HOST_PREV)
++struct XfPrev { bool full; uint32_t idx, w[12], sum; } xfprev;
++uint64_t xfprev_sent, xfprev_bad;
++
+ void xf_load(uint32_t addr, uint32_t n, const uint8_t* src) {
+-    if (addr >= 0x1058) return;
+-    if (addr + n > 0x1058) n = 0x1058 - addr;
++    if (addr == XF_HOST_PREV) {
++        xfprev.full = n == 14;
++        if (n == 14) {
++            xfprev.idx = be32(src);
++            for (int i = 0; i < 12; ++i) xfprev.w[i] = be32(src + 4 + 4 * i);
++            xfprev.sum = be32(src + 52);
++        }
++        return;
++    }
++    if (addr >= XF_HOST_END) return;
++    if (addr + n > XF_HOST_END) n = XF_HOST_END - addr;
+     for (uint32_t i = 0; i < n; ++i) xf[addr + i] = be32(src + 4 * i);
+     if (FILE* tf = trace_file()) {
+         std::fprintf(tf, "XF %04X %u:", addr, n);
+@@ -540,7 +641,24 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+         uint32_t d = be32(p + 1), idx = d >> 16, cnt = (d >> 12 & 15) + 1, addr = d & 0xFFF;
+         int arr = 12 + (op - 0x20) / 8;
+         uint32_t src = cp[0xA0 + arr] + idx * cp[0xB0 + arr];
+-        if (mem_ok(src & 0x1FFFFFFF, 4 * cnt)) xf_load(addr, cnt, host(virt(src)));
++        if (mem_ok(src & 0x1FFFFFFF, 4 * cnt)) {
++            xf_load(addr, cnt, host(virt(src)));
++            if (xfprev.full && arr == 12 && cnt == 12 && addr + 12 <= 0x100) {
++                if (xfprev.idx == idx && xf_prev_sum(&xf[addr], 12) == xfprev.sum) {
++                    ++xfprev_sent;
++                    if (video) {
++                        put<uint8_t>(VC_XFPREV);
++                        put<uint16_t>((uint16_t)addr);
++                        put<uint16_t>(12);
++                        std::memcpy(grow(48), xfprev.w, 48);
++                    }
++                } else if (++xfprev_bad <= 5) {
++                    rt_log("gx: previous-matrix mailbox for index %u, loaded %u (checksum %s)", xfprev.idx, idx,
++                           xf_prev_sum(&xf[addr], 12) == xfprev.sum ? "ok" : "differs");
++                }
++            }
++            xfprev.full = false;
++        }
+         return 5;
+     }
+     case 0x40:
+@@ -556,8 +674,8 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
      if (op >= 0x80 && op < 0xC0) {
          if (n < 3) return 0;
          uint32_t count = (uint32_t)p[1] << 8 | p[2];
@@ -465,7 +527,7 @@ index f3b4379..2a311f3 100644
          if (n < len) return 0;
          ++st.draws;
          st.verts += count;
-@@ -586,10 +672,10 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+@@ -586,10 +704,10 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
              uint8_t fl;
              if (g_vperf_on) {
                  auto t0 = std::chrono::steady_clock::now();
@@ -478,7 +540,7 @@ index f3b4379..2a311f3 100644
              }
              if (extend && rec[draw_hdr + 2] != fl) {      // other attributes: a draw of its own
                  const uint8_t hdr[7] = {VC_DRAW, (uint8_t)(op & 0xF8), 0, 0, 0, 0, 0};
-@@ -794,7 +880,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+@@ -794,7 +912,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
      held.push_back(h);
      if (cp_overflow()) {
          static bool told = false;
@@ -487,9 +549,18 @@ index f3b4379..2a311f3 100644
      }
      if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
  }
-@@ -874,3 +960,4 @@ void gx_report() {
+@@ -868,9 +986,11 @@ uint32_t gx_irq() {
+ 
+ void gx_report() {
+     rt_log("gx: %llu commands, %llu draws (%llu vertices), %llu display lists, %llu EFB copies "
+-           "(%llu frames), %llu draw-done, %llu texture uploads, %llu EFB peeks (%llu read-backs)",
++           "(%llu frames), %llu draw-done, %llu texture uploads, %llu EFB peeks (%llu read-backs), "
++           "%llu previous matrices (%llu refused)",
+            (unsigned long long)st.cmds, (unsigned long long)st.draws, (unsigned long long)st.verts,
+            (unsigned long long)st.dls, (unsigned long long)st.copies, (unsigned long long)st.frames,
             (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
-            (unsigned long long)st.readbacks);
+-           (unsigned long long)st.readbacks);
++           (unsigned long long)st.readbacks, (unsigned long long)xfprev_sent, (unsigned long long)xfprev_bad);
  }
 +void gx_set_fifo_overflow(bool on) { g_fifo_overflow = on; }
 diff --git a/runtime/hw.cpp b/runtime/hw.cpp
@@ -623,10 +694,18 @@ index daf73d5..bfe4591 100644
  // A block the AI DMA starts playing: frames of big-endian 16-bit stereo,
  // right then left, as the Wii's AI reads them.
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..b9711a7 100644
+index 8fa3ddb..e8b32d4 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
-@@ -1046,6 +1046,8 @@ struct Binding { SDL_Scancode key; uint32_t mouse; uint32_t bits; bool shake; bo
+@@ -956,6 +956,7 @@ void exec(const std::vector<uint8_t>& data) {
+         case VC_TEXEFB: { uint8_t m = rd<uint8_t>(p); map_src[m] = 1ull << 32 | rd<uint32_t>(p); break; }
+         case VC_FRAME: break;
+         case VC_DRAWDONE: gx_draw_done_reached(); break;
++        case VC_XFPREV: { rd<uint16_t>(p); uint16_t n = rd<uint16_t>(p); p += 4u * n; break; }   // motion vectors: not used here
+         default: rt_die("video: bad record byte %02X", p[-1]);
+         }
+     }
+@@ -1046,6 +1047,8 @@ struct Binding { SDL_Scancode key; uint32_t mouse; uint32_t bits; bool shake; bo
  // not Remote buttons: the Remote raised, pointing up (PadState::tilt)
  constexpr uint32_t kRaisePlus = 1u << 24, kRaiseMinus = 1u << 25;
  constexpr uint32_t kWalk = 1u << 26;                // the Nunchuk's stick at half its travel
@@ -635,7 +714,7 @@ index 8fa3ddb..b9711a7 100644
  // the Classic's buttons (KPAD_CL_*), and its sticks pushed to the full by a key
  enum : uint32_t { CL_UP = 0x0001, CL_LEFT = 0x0002, CL_ZR = 0x0004, CL_X = 0x0008, CL_A = 0x0010,
                    CL_Y = 0x0020, CL_B = 0x0040, CL_ZL = 0x0080, CL_R = 0x0200, CL_PLUS = 0x0400,
-@@ -1127,7 +1129,9 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1127,7 +1130,9 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
                                    {"Raise", kRaisePlus}, {"Raise Alt", kRaiseMinus},
                                    {"C", 0x4000}, {"Z", 0x2000},                  // the Nunchuk's
                                    {"Stick Up", kStick << 0}, {"Stick Down", kStick << 1},
@@ -646,7 +725,7 @@ index 8fa3ddb..b9711a7 100644
      static const Btn cl_buttons[] = {{"A", CL_A}, {"B", CL_B}, {"X", CL_X}, {"Y", CL_Y}, {"L", CL_L}, {"R", CL_R},
                                       {"ZL", CL_ZL}, {"ZR", CL_ZR}, {"Plus", CL_PLUS}, {"Minus", CL_MINUS},
                                       {"Home", CL_HOME}, {"Up", CL_UP}, {"Down", CL_DOWN}, {"Left", CL_LEFT},
-@@ -1395,7 +1399,9 @@ void update_pad() {
+@@ -1395,7 +1400,9 @@ void update_pad() {
          if (p.sx && p.sy) { p.sx *= 0.7071f; p.sy *= 0.7071f; }
          if (p.buttons & kWalk) { p.sx *= 0.5f; p.sy *= 0.5f; }
      }
@@ -657,7 +736,7 @@ index 8fa3ddb..b9711a7 100644
      int ww = 0, wh = 0;
      SDL_GetWindowSize(win, &ww, &wh);                        // mouse coordinates are in window units
      if (ww > 0 && wh > 0 && (SDL_GetWindowFlags(win) & SDL_WINDOW_MOUSE_FOCUS)) {
-@@ -1680,9 +1686,33 @@ void video_take_mouse_motion(float& dx, float& dy) {
+@@ -1680,9 +1687,33 @@ void video_take_mouse_motion(float& dx, float& dy) {
      motion_x = motion_y = 0;
  }
  
@@ -692,7 +771,7 @@ index 8fa3ddb..b9711a7 100644
  }
  ClassicState video_classic(int chan) {
      std::lock_guard<std::mutex> lk(pad_mx);
-@@ -1711,6 +1741,8 @@ void video_run(const char* title) {
+@@ -1711,6 +1742,8 @@ void video_run(const char* title) {
      int w0 = opt.window_w ? opt.window_w : (opt.widescreen ? 1280 : 960), h0 = opt.window_h ? opt.window_h : 720;
      SDL_WindowFlags wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
      if (opt.fullscreen) wflags |= SDL_WINDOW_FULLSCREEN;
@@ -702,20 +781,48 @@ index 8fa3ddb..b9711a7 100644
      if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
      SDL_GLContext ctx = SDL_GL_CreateContext(win);
 diff --git a/runtime/video.h b/runtime/video.h
-index 3853216..9484f31 100644
+index 3853216..11c6d9c 100644
 --- a/runtime/video.h
 +++ b/runtime/video.h
-@@ -78,6 +78,9 @@ struct VideoOptions {
+@@ -34,7 +34,21 @@ struct GVtx {
+ };
+ static_assert(sizeof(GVtx) == 132, "GVtx layout");
+ 
+-enum : uint8_t { VC_BP = 1, VC_XF, VC_DRAW, VC_TEXUP, VC_TEXBIND, VC_TEXEFB, VC_FRAME, VC_DRAWDONE };
++enum : uint8_t { VC_BP = 1, VC_XF, VC_DRAW, VC_TEXUP, VC_TEXBIND, VC_TEXEFB, VC_FRAME, VC_DRAWDONE, VC_XFPREV };
++// XF addresses past GX's (0x1058-0x107F): host data a port puts into the FIFO
++// as ordinary XF loads, in order with the game's commands (renderer_plan.md
++// R3): 0x1060-0x106E the camera of the scene pass that follows (a port's own layout).
++// 0x1070, 14 words, is a mailbox gx.cpp keeps to itself: the previous frame's value of a
++// position matrix the next indexed load from array A (CP 0xAC) brings in: [index, 12 words,
++// xf_prev_sum of the current 12 words as the port read them]. If that load has the index and
++// its words match the checksum, gx.cpp puts VC_XFPREV after its VC_XF (u16 addr, u16 n, n
++// words: the previous value of the XF words just loaded), for per-object motion vectors.
++constexpr uint32_t XF_GX_END = 0x1058, XF_HOST_END = 0x1080, XF_HOST_VIEW = 0x1060, XF_HOST_PREV = 0x1070;
++inline uint32_t xf_prev_sum(const uint32_t* w, uint32_t n) {
++    uint32_t h = 2166136261u;
++    for (uint32_t i = 0; i < n; ++i) h = (h ^ w[i]) * 16777619u;
++    return h;
++}
+ enum : uint8_t { VTX_COL0 = 1, VTX_COL1 = 2, VTX_NRM = 4, VTX_NBT = 8 };
+ 
+ // gxshader.cpp: a register that shapes a program's code, masked to the bits
+@@ -78,6 +92,14 @@ struct VideoOptions {
      // the background as the game starts, before it first draws with them.
      std::string shader_list;                 // the list this machine's runs add to; empty = none
      std::vector<std::string> shader_lists;   // lists only read (--shader-list): a port's own
 +    std::string renderer;                    // the backend (a port's renderer: gl, vulkan); empty = the port's default
 +    int msaa = 1;                            // samples per EFB pixel
 +    int aniso = 1;                           // maximum anisotropy of mip-mapped linear sampling
++    // a temporal upscaler (a port's renderer: fsr, fsr2, fsr3, fsr4; empty or off = none): the 3D scene is
++    // drawn at the EFB x scale / ratio, upscaled to EFB x scale, and the HUD drawn after at EFB x scale
++    std::string upscale;
++    std::string upscale_quality;             // quality (1.5), balanced (1.7), performance (2), ultra (3); default quality
++    float render_scale = 0;                  // the scene's scale with the upscaler, overriding the quality's ratio
      int input = -1;                          // channel 1's sources, INPUT_MODE_* (windows.h has INPUT_*); -1: the key file's
  };
  enum { INPUT_MODE_AUTO, INPUT_MODE_PAD, INPUT_MODE_KEYBOARD };
-@@ -89,8 +92,18 @@ void video_configure(const VideoOptions& o);
+@@ -89,8 +111,18 @@ void video_configure(const VideoOptions& o);
  // sign of KPAD's acc.z then, while a game's expectation is found out)
  // The Nunchuk (for a game that plays with one: wpad_set_nunchuk): C and Z in
  // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).
@@ -736,7 +843,7 @@ index 3853216..9484f31 100644
  // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
  // DualSense, Switch Pro...) are Classic Controllers, on channels in the
 diff --git a/runtime/wiiboot.cpp b/runtime/wiiboot.cpp
-index 245344a..97b70f0 100644
+index 245344a..44230d2 100644
 --- a/runtime/wiiboot.cpp
 +++ b/runtime/wiiboot.cpp
 @@ -48,7 +48,7 @@ int main(int argc, char** argv) {
@@ -748,17 +855,20 @@ index 245344a..97b70f0 100644
                               "                            [--input auto|pad|keyboard]\n");
          return 2;
      }
-@@ -66,6 +66,9 @@ int main(int argc, char** argv) {
+@@ -66,6 +66,12 @@ int main(int argc, char** argv) {
          else if (!std::strcmp(argv[i], "--no-video")) vo.enabled = false;
          else if (!std::strcmp(argv[i], "--no-audio")) audio = false;
          else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) vo.scale = std::atoi(argv[++i]);
 +        else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) vo.renderer = argv[++i];
 +        else if (!std::strcmp(argv[i], "--msaa") && i + 1 < argc) vo.msaa = std::max(1, std::atoi(argv[++i]));
 +        else if (!std::strcmp(argv[i], "--aniso") && i + 1 < argc) vo.aniso = std::max(1, std::atoi(argv[++i]));
++        else if (!std::strcmp(argv[i], "--upscale") && i + 1 < argc) vo.upscale = argv[++i];
++        else if (!std::strcmp(argv[i], "--upscale-quality") && i + 1 < argc) vo.upscale_quality = argv[++i];
++        else if (!std::strcmp(argv[i], "--render-scale") && i + 1 < argc) vo.render_scale = std::atof(argv[++i]);
          else if (!std::strcmp(argv[i], "--frames-ahead") && i + 1 < argc) vo.frames_ahead = std::max(1, std::atoi(argv[++i]));
          else if (!std::strcmp(argv[i], "--dump") && i + 1 < argc) vo.dump_dir = argv[++i];
          else if (!std::strcmp(argv[i], "--dump-every") && i + 1 < argc) vo.dump_every = std::max(1, std::atoi(argv[++i]));
-@@ -83,6 +86,10 @@ int main(int argc, char** argv) {
+@@ -83,6 +89,10 @@ int main(int argc, char** argv) {
              ++i;
          } else if (!std::strcmp(argv[i], "--fullscreen")) vo.fullscreen = true;
          else if (!std::strcmp(argv[i], "--keys") && i + 1 < argc) vo.keys = argv[++i];

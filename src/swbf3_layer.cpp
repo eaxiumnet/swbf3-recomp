@@ -16,6 +16,7 @@
 #include <chrono>
 #include <atomic>
 #include <cmath>
+#include <unordered_map>
 #include <functional>
 #include <map>
 #ifdef _WIN32
@@ -28,6 +29,7 @@
 
 #include <set>
 #include <cstdio>
+bool video_wants_motion();     // src/render/video.cpp: the R3 hooks feed only a temporal upscaler
 
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
@@ -342,6 +344,121 @@ void pad_main() {
     }
 }
 
+// R3 (docs/renderer_plan.md): the camera of each scene pass, into the FIFO.
+// 803E2678 copies the camera's rotation (3x4 at 80942EB8, camera to world, no
+// translation: the game draws relative to the camera) to 80941560 once per
+// pass, before the pass's draws. The view's translation (eye space, so it turns
+// with the camera) is kept after it, at 80942EE8. The
+// renderer needs it for camera motion vectors; read anywhere else, it would
+// be a frame off whenever the GP runs behind the CPU (a FIFO breakpoint holds
+// the next frame's commands). So it travels with the commands: an XF load to
+// XF_HOST_VIEW, an address with no GX register, which the renderer records.
+PPCFunc o_view;
+void view_to_fifo() {
+    ppc_mmio_write(0xCC008000, 0x10, 1);
+    ppc_mmio_write(0xCC008000, 14u << 16 | XF_HOST_VIEW, 4);
+    for (uint32_t i = 0; i < 12; ++i) ppc_mmio_write(0xCC008000, ld32(0x80941560 + 4 * i), 4);
+    for (uint32_t i = 0; i < 3; ++i) ppc_mmio_write(0xCC008000, ld32(0x80942EE8 + 4 * i), 4);
+    static const bool log = std::getenv("SWBF3_VIEWLOG") != nullptr;
+    static int n = 0;
+    if (log && ++n % 120 == 0) {
+        std::string s;
+        char b[24];
+        for (uint32_t a = 0x80942E60; a < 0x80942F60; a += 4) { float f; uint32_t u = ld32(a); std::memcpy(&f, &u, 4); std::snprintf(b, sizeof b, " %.2f", f); s += b; }
+        rt_log("viewlog %d:%s", n, s.c_str());
+    }
+}
+
+// R3 step 4: the previous frame's palette matrices, for per-object motion vectors. 803E2D30 loads
+// an item's matrices (palette entries of 0x54 bytes at ctx = *0x80941320; the second half at
+// +0x73800 that ctx+0x8F84C would pick is never used in play) with GXLoadPosMtxIndx (804A0D0C); the
+// item comes from 803E29F8, called inside it before each item's loads. The palette is allocated anew
+// each frame, so an index means nothing a frame later: a matrix is known by its item's identity (+0,
+// +4, +8 together: no two loads of a frame share it in a match; each alone does) and its place in the
+// item (base +0xE, or the skinned block +0x10). A frame is counted by GXCopyDisp. Before each load,
+// the previous frame's value of the same matrix goes into gx.cpp's mailbox (video.h XF_HOST_PREV), in
+// order with the commands, with a checksum of the current value: gx.cpp checks it against what the
+// load reads. A key two loads of one frame share is not trusted that frame or the next; a matrix that
+// moved over 300 units in eye space (a respawn) has no previous value.
+PPCFunc o_palset, o_palitem, o_ldpos, o_copydisp;
+uint32_t pal_copies = 0;
+int pal_depth = 0;
+uint32_t pal_item = 0;
+struct PalEntry { uint32_t cur[12], prev[12]; uint32_t fcur = 0, fprev = 0, ncur = 0; bool clash = false, clash_prev = false; };
+std::unordered_map<uint64_t, PalEntry> pal;
+uint32_t pal_frame = 1, pal_frame_copies = ~0u;
+struct PalStats { uint64_t loads, sent, clash, fresh, jump; } pal_st;
+const bool pal_off = std::getenv("SWBF3_NO_PALPREV") != nullptr;
+
+// SWBF3_PALLOG: how unique each candidate key is (loads whose key another load of the frame had with
+// another index), every 300 frames
+struct PalKeyStat { std::unordered_map<uint64_t, uint32_t> seen; uint64_t clash = 0; };
+PalKeyStat pal_ks[4];
+const bool pal_log = std::getenv("SWBF3_PALLOG") != nullptr;
+
+uint64_t pal_mix(uint64_t h, uint32_t v) { return (h ^ v) * 1099511628211ull; }
+
+void pal_load(uint32_t n) {
+    uint32_t ctx = ld32(0x80941320);
+    if (!ctx || !pal_item) return;
+    if (pal_copies != pal_frame_copies) {                    // a frame since the last load (GXCopyDisp)
+        pal_frame_copies = pal_copies;
+        ++pal_frame;
+        if (pal_log && pal_frame % 300 == 0) {
+            rt_log("palprev %u: %llu loads, %llu with a previous value, %llu shared keys, %llu new, %llu jumps; "
+                   "keys' clashes: +0 %llu, +4 %llu, +8 %llu, +0+4+8 %llu; %zu entries",
+                   pal_frame, (unsigned long long)pal_st.loads, (unsigned long long)pal_st.sent, (unsigned long long)pal_st.clash,
+                   (unsigned long long)pal_st.fresh, (unsigned long long)pal_st.jump, (unsigned long long)pal_ks[0].clash,
+                   (unsigned long long)pal_ks[1].clash, (unsigned long long)pal_ks[2].clash, (unsigned long long)pal_ks[3].clash,
+                   pal.size());
+            pal_st = PalStats{};
+            for (auto& k : pal_ks) k.clash = 0;
+        }
+        for (auto& k : pal_ks) k.seen.clear();
+        if (pal_frame % 64 == 0)                             // entries not seen for a while
+            for (auto it = pal.begin(); it != pal.end();) it = pal_frame - it->second.fcur > 8 ? pal.erase(it) : std::next(it);
+    }
+    uint32_t it = pal_item, base = ld16(it + 0xE), bl = ld16(it + 0x10);
+    uint32_t off = (bl != 0xFFFF && n >= bl && (bl > base || n < base)) ? 0x10000 | ((n - bl) & 0xFFFF) : (n - base) & 0xFFFF;
+    uint32_t i0 = ld32(it), i4 = ld32(it + 4), i8 = ld32(it + 8);
+    uint64_t key = pal_mix(pal_mix(pal_mix(pal_mix(1469598103934665603ull, i0), i4), i8), off);
+    if (pal_log) {
+        uint64_t ks[4] = {(uint64_t)i0 << 20 ^ off, (uint64_t)i4 << 20 ^ off, (uint64_t)i8 << 20 ^ off, key};
+        for (int k = 0; k < 4; ++k) {
+            auto [e, fresh] = pal_ks[k].seen.emplace(ks[k], n);
+            if (!fresh && e->second != n) ++pal_ks[k].clash;
+        }
+    }
+    ++pal_st.loads;
+    uint32_t a = ctx + n * 0x54, w[12];
+    for (int i = 0; i < 12; ++i) w[i] = ld32(a + 4 * i);
+    PalEntry& e = pal[key];
+    if (e.fcur != pal_frame) {
+        if (e.fcur) {
+            std::memcpy(e.prev, e.cur, sizeof e.cur);
+            e.fprev = e.fcur;
+            e.clash_prev = e.clash;
+        }
+        std::memcpy(e.cur, w, sizeof w);
+        e.fcur = pal_frame;
+        e.ncur = n;
+        e.clash = false;
+    } else if (e.ncur != n) {
+        e.clash = true;
+    }
+    if (e.clash || e.clash_prev) { ++pal_st.clash; return; }
+    if (e.fprev != pal_frame - 1) { ++pal_st.fresh; return; }
+    float t[6];
+    for (int i = 0; i < 3; ++i) { std::memcpy(&t[i], &w[4 * i + 3], 4); std::memcpy(&t[3 + i], &e.prev[4 * i + 3], 4); }
+    if (std::fabs(t[0] - t[3]) + std::fabs(t[1] - t[4]) + std::fabs(t[2] - t[5]) > 300.0f) { ++pal_st.jump; return; }
+    ++pal_st.sent;
+    ppc_mmio_write(0xCC008000, 0x10, 1);
+    ppc_mmio_write(0xCC008000, 13u << 16 | XF_HOST_PREV, 4);
+    ppc_mmio_write(0xCC008000, n, 4);
+    for (int i = 0; i < 12; ++i) ppc_mmio_write(0xCC008000, e.prev[i], 4);
+    ppc_mmio_write(0xCC008000, xf_prev_sum(w, 12), 4);
+}
+
 #ifdef SWBF3_PGO_GEN
 extern "C" void __gcov_dump(void);
 #endif
@@ -444,6 +561,39 @@ void install() {
         std::thread([d = std::atof(s)] { std::this_thread::sleep_for(std::chrono::duration<double>(d)); __gcov_dump(); rt_log("pgo: profile written"); }).detach();
 #endif
     if (std::getenv("SWBF3_STATS")) { std::setvbuf(stdout, nullptr, _IONBF, 0); std::thread(stats_main).detach(); }
+    if (!std::getenv("SWBF3_NO_VIEW") && !pal_off) {
+        o_palset = rt_override(0x803E2D30, "an item's palette matrices (+ their previous values into the FIFO, R3)", [](PPCContext& c) {
+            if (!video_wants_motion()) { o_palset(c); return; }
+            ++pal_depth;
+            pal_item = 0;
+            o_palset(c);
+            --pal_depth;
+            pal_item = 0;
+        });
+        o_palitem = rt_override(0x803E29F8, "a draw item by index (R3: which item 803E2D30 loads)", [](PPCContext& c) {
+            o_palitem(c);
+            if (pal_depth) pal_item = c.r[3];
+        });
+        o_copydisp = rt_override(0x8049E0B0, "GXCopyDisp (R3: a frame's end, for the previous matrices)", [](PPCContext& c) {
+            ++pal_copies;
+            o_copydisp(c);
+        });
+        o_ldpos = rt_override(0x804A0D0C, "GXLoadPosMtxIndx (R3: the matrix's previous value first)", [](PPCContext& c) {
+            if (pal_depth) pal_load(c.r[3] & 0xFFFF);
+            o_ldpos(c);
+        });
+    }
+    if (!std::getenv("SWBF3_NO_VIEW"))
+        o_view = rt_override(0x803E2678, "the pass's view (+ into the FIFO for the renderer)", [](PPCContext& c) {
+            o_view(c);
+            if (video_wants_motion()) view_to_fifo();
+        });
+    // SWBF3_TRACE_AT=T: the GX commands of the first frame after T seconds to gxtrace_N.txt (as F12)
+    if (const char* e = std::getenv("SWBF3_TRACE_AT"))
+        std::thread([](double t) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(t));
+            gx_trace_next_frame();
+        }, std::atof(e)).detach();
     o_poll = rt_override(0x80468248, "inputHW_PollControllers (+ PC motion pulses)", [](PPCContext& c) {
         // a pulse holds for kHold polls: about 100 ms, as long as a real flick reads
         static uint32_t age[32];
@@ -548,18 +698,21 @@ void install() {
     });
     // Blank hint icon: "Play as <hero>? [holocronSwitcherOn] to accept" is the
     // PS3/360 string; the Wii mapper has no rule of that name (the Wii takes the
-    // hero through the holocron switcher: 1, then A), so
-    // CPlayerInputMapper::GetButtonNumFromRuleName (8030676C, (mapper, name) ->
-    // button or -1) found nothing and the glyph was empty. A miss on that name
-    // is asked again as "awarenessHolocronToggle" (the DOL's string at 80672A70).
-    o_rule_button = rt_override(0x8030676C, "GetButtonNumFromRuleName (holocronSwitcherOn -> the Wii's 1 button)", [](PPCContext& c) {
-        uint32_t mapper = c.r[3], name = c.r[4];
+    // hero through the holocron switcher: 1, then A), so nothing was drawn. The
+    // hint expander (8006B980) copies a [tag] into a 32-byte name and asks
+    // 803067F8 (mapper, name, ?, out, room, ?) to write the button's glyph; a
+    // miss (0) on that name is asked again as "awarenessHolocronToggle".
+    o_rule_button = rt_override(0x803067F8, "hint glyph writer (holocronSwitcherOn -> the Wii's 1 button)", [](PPCContext& c) {
+        PPCContext in = c;
         o_rule_button(c);
-        if ((int32_t)c.r[3] == -1 && name && guest_str(name) == "holocronSwitcherOn") {
-            c.r[3] = mapper; c.r[4] = 0x80672A70;
+        if (c.r[3] == 0 && in.r[4] && guest_str(in.r[4]) == "holocronSwitcherOn") {
+            const char alias[] = "awarenessHolocronToggle";
+            for (uint32_t i = 0; i < sizeof alias; ++i) st8(in.r[4] + i, (uint8_t)alias[i]);
+            uint32_t lr = c.lr;
+            c = in; c.lr = lr;
             o_rule_button(c);
             static bool said = false;
-            if (!said) { said = true; rt_log("hint: [holocronSwitcherOn] -> button %d", (int32_t)c.r[3]); }
+            if (!said) { said = true; rt_log("hint: [holocronSwitcherOn] -> %s", c.r[3] ? "the 1 button's glyph" : "still nothing"); }
         }
     });
     // Engine plan P2: native disc reads. The engine reads through its own thin
