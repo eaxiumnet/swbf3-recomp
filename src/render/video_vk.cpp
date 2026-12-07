@@ -1200,7 +1200,8 @@ bool init(const std::string& want, uint32_t rw, uint32_t rh, uint32_t ow, uint32
     Dispatch = (PfnFfxDispatch)SDL_LoadFunction(lib, "ffxDispatch");
     if (!Create || !Query || !Dispatch) { rt_log("fsr: the loader DLL lacks the ffx API"); return false; }
     VkDeviceContext dc{vdev, gpu, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr};
-    // the upscaler versions the DLL has; --upscale fsr2/fsr3/fsr4 picks the first of that major number
+    // the upscaler versions the DLL has (newest first); --upscale fsr2/fsr3/fsr4 picks the first of that
+    // major number, plain fsr the first of 3 or newer
     uint64_t n = 0;
     ffxQueryDescGetVersions q{};
     q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
@@ -1220,7 +1221,7 @@ bool init(const std::string& want, uint32_t rw, uint32_t rh, uint32_t ow, uint32
         const char* nm = names[i] ? names[i] : "?";
         list += std::string(i ? ", " : "") + nm;
         const char* d = nm + std::strcspn(nm, "0123456789");
-        if (pick < 0 && major && *d == major) pick = (int)i;
+        if (pick < 0 && (major ? *d == major : *d >= '3')) pick = (int)i;   // plain fsr: the newest of 3 and up (2.3.4 darkens)
     }
     rt_log("fsr: upscaler versions in the DLL: %s", list.c_str());
     if (major && pick < 0) rt_log("fsr: no %s in the DLL: its default", want.c_str());

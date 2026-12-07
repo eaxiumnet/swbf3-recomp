@@ -228,7 +228,7 @@ and HUD is learned in the renderer), the camera travels in the FIFO, the hooks a
 803E2784/803E5E64, and the palette is not double-buffered in play. The plan below is kept for
 the reasoning.
 
-**Options.** `--upscale fsr2|fsr3|fsr|linear|off` (`fsr` takes the DLL's newest upscaler; the
+**Options.** `--upscale fsr2|fsr3|fsr|linear|off` (`fsr`, recommended, takes the DLL's newest upscaler of version 3 or later; the
 digit picks a major version), `--upscale-quality quality|balanced|performance|ultra|native` (1.5,
 1.7, 2.0, 3.0 or 1 times smaller per axis than the output) and `--render-scale F` (the scene's
 scale of the 640 x 528 EFB, fractional, for example 1.33; it overrides the quality). `linear` is the same split with a bilinear upscale. Without `--upscale`
