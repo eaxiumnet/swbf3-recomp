@@ -104,8 +104,7 @@ with "copy"/"tex" and found/MISSING), and `SWBF3_DVDLOG=1`. Runs in
   `minimap_mask`/`map_box`/`map_bitmask`/`map_glass_effect` are opened.
   `CDrawAsBackgroundComponent::Serialise` (802BA75C) reads `minimapsets` last
   and drops the result. `GUI_Map_Rendering::vf05` (8027C99C) loads only the
-  12-entry icon atlas. In r2.91120a the minimap is unfinished. Another
-  community PC recomp lists "multi-level minimaps" as its own addition.
+  12-entry icon atlas. In r2.91120a the minimap is unfinished.
 - **Fix (not done):** a native minimap. Parse `minimapsets` from the level's
   setup, load the textures, draw them in the radar viewport under the markers
   (position and rotation from the player) and into the spawn-map box. Hide
