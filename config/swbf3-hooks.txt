@@ -26,4 +26,22 @@ MIXInit                      # A1: its table is sized for the voice count
 80485634   # OSSetPeriodicAlarm: the Remote speaker alarm is never armed; SWBF3_ALARMLOG
 80463AC8   # the Remote speaker alarm handler: a no-op (src/swbf3_layer.cpp)
 8014FC04   # melee_component_bf::vf43: W8, the hero moves relative to facing (src/swbf3_layer.cpp)
-8030676C   # GetButtonNumFromRuleName: the hero prompt's glyph (src/swbf3_layer.cpp)
+803067F8   # hint glyph writer: the hero prompt's glyph (src/swbf3_layer.cpp)
+804A3CBC   # DVDReadPrio: P2 native disc read (src/swbf3_layer.cpp)
+803F0A70   # hwStreamReadAsync: P2 native stream read
+8005942C                     # AIGroupBF::sub_8005942C: route-chain copy; bounded (docs/fixes.md #1)
+8018BB54                     # create_GUI_Menu_Scoreboard_BF: logged with SWBF3_FIXLOG=1
+8000772C                     # AI brain SetLabel(fmt, ...): bot probe (docs/fixes.md #5)
+800889BC                     # GC battle-result handler: one move each (docs/fixes.md W15)
+# gameplay fixes from the 0.4.3 backlog (docs/fixes.md); each is switched in config/overrides.txt
+803871C8   # 4x4 point transform: ai_flying_sidestep (only at two call sites in 8004A2B4)
+800DEC24   # effect spawn by name (mgr, name, ...) -> handle: SWBF3_FXLOG (the W1 check, docs/fixes.md)
+802E0C68   # CExplosionMgr::NewExplosion: explosion_effect_guard (an effect index with no template)
+800F66F8   # effect template slot: explosion_effect_guard (with 802E0C68)
+800F649C   # effect spawn: explosion_effect_guard (with 802E0C68)
+800F1DF4   # ticking_stone flak fuse tick: flak_bolts_hit
+80006EC0   # |a-b|^2: flak_bolts_hit (only inside 800F1DF4, at 800F1ED4/800F1EE8/800F1FD0)
+8003B854   # CBFAIPilotState::AttackTick: ai_pilot_missiles
+8001DBD8   # mathApproachf: ai_pilot_missiles (only at 8003BC3C)
+80044F18   # AI aim with lead: ai_pilot_missiles (restores before the primary path, 8003BCCC)
+80041CA8   # AI pilot fire: ai_pilot_missiles (counts secondaries fired from 8003BDE0)

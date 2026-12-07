@@ -20,6 +20,9 @@ Written from public SDK docs and observed behaviour.
 |---|---|---|---|---|
 | P1 | Input | Bluetooth/WPAD emulation fed by SDL | SDL3 straight into the game's KPAD/WPAD reads; PC-native actions (mouse aim, rebinding, pads) | real PC controls, no pointer emulation |
 | P2 | Disc / NAND | emulated DVD drive + IOS | direct host file I/O and a mods overlay; saves in a user folder | no I/O races (bug B8 was one), faster loading |
+
+P2 status: disc reads are native (`DVDReadPrio`, `hwStreamReadAsync`; loads 33-45% faster, bringup_log "P2"); NAND is still the emulated IOS.
+
 | P3 | OS threads / alarms / interrupts | emulated decrementer and interrupt delivery | host threads and timers | stability, lower CPU overhead |
 | P4 | Audio (AX/DSP) | emulated DSP | native mixer on SDL3 audio; game streams decoded on the host | correct audio, more voices, no DSP emulation cost |
 | P5 | Video / GX | game FIFO, then wiikit decoder, then GL | the game's draw list (803E5E64) and skinning palette (803E2784) are overridden to submit straight to the new backend (`renderer` branch: NVRHI Vulkan/D3D12). The FIFO path stays as the fallback and as the reference to diff against | speed, per-object motion vectors for FSR/DLSS/XeSS, HD assets |

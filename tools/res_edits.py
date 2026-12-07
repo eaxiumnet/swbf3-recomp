@@ -9,6 +9,7 @@ A mod's build.py writes mods/<mod>/res_edits.tsv (git-ignored, made from the use
 enabled mod in folder order, decompiles each manager once (rcases' tool, FRD_RESCOMP), applies them
 (a later mod wins on the same field), compiles once into the overlay, and decompiles the result
 again: the run fails unless only the edited fields changed. So mods that edit the same file stack.
+If an enabled mod's disc/ ships the whole compiled file, the edits are applied on top of that file.
 
 The instance block headed `<kind> <instance>` gets `field = value` inside its sub-block `block`
 (`.` = the instance block itself): an existing line of that field at that level is replaced,
@@ -101,9 +102,12 @@ def apply_all(mods, data, extract):
     rc = Rescomp(data, work)
     overlay = os.path.join(extract, "overlay", "files")
     for war, edits in by_war.items():
-        if os.path.exists(os.path.join(overlay, *EMBED.split("/"), *war.split("/"))):
-            print(f"res edits: a mod's disc/ also replaces {war}; the edits apply to the shipped file and win")
         res = rc.decompile(war)
+        shipped = os.path.join(overlay, *EMBED.split("/"), *war.split("/"))
+        if os.path.exists(shipped):   # a mod's disc/ replaced the whole file: edit that one
+            print(f"res edits: a mod's disc/ replaces {war}; the edits apply on top of it")
+            shutil.copy(shipped, os.path.join(work, "in", *war.split("/")))
+            rc._run([rc.decomp, "-t", "in/data/bf/templates.war", "-i", "in", "-o", "dec", war])
         orig = open(res, encoding="latin-1").readlines()
         lines = list(orig)
         seen = {}

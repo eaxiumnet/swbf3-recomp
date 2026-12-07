@@ -194,10 +194,18 @@ index d0baebf..3ee42ef 100644
          std::fprintf(out, "  %08X  %s\n", lr, rt_name(lr).c_str());
          sp = next;
 diff --git a/runtime/disc.cpp b/runtime/disc.cpp
-index 356b1e4..5ae4cf2 100644
+index 356b1e4..c3d7245 100644
 --- a/runtime/disc.cpp
 +++ b/runtime/disc.cpp
-@@ -65,7 +65,13 @@ void walk(const std::string& root) {
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <cstring>
+ #include <map>
++#include <mutex>
+ #include <vector>
+ #ifndef _WIN32
+ #define _fseeki64 fseeko
+@@ -65,7 +66,13 @@ void walk(const std::string& root) {
          while (i >= stack.back().first) stack.pop_back();
          std::string name = names + (be32(e) & 0xFFFFFF);
          if (e[0]) stack.push_back({be32(e + 8), stack.back().second + name + "/"});
@@ -212,7 +220,16 @@ index 356b1e4..5ae4cf2 100644
      }
  }
  
-@@ -97,6 +103,12 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
+@@ -89,6 +96,8 @@ bool disc_open(const char* dir) {
+ }
+ 
+ size_t disc_read(uint64_t off, void* dst, size_t n) {
++    static std::mutex mu;                            // the emulated DI and a game layer's native reads share the handle cache
++    std::lock_guard<std::mutex> lk(mu);
+     uint8_t* out = static_cast<uint8_t*>(dst);
+     std::memset(out, 0, n);
+     auto it = std::upper_bound(g_regions.begin(), g_regions.end(), off,
+@@ -97,6 +106,12 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
      for (; it != g_regions.end() && it->off < off + n; ++it) {
          uint64_t a = std::max(off, it->off), b = std::min(off + n, it->off + it->size);
          if (a >= b) continue;
@@ -225,7 +242,7 @@ index 356b1e4..5ae4cf2 100644
          FILE*& f = g_files[it->path];
          // WIIKIT_DISCLOG=1: each file when first read; =all: every read
          static const char* log = std::getenv("WIIKIT_DISCLOG");
-@@ -106,7 +118,7 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
+@@ -106,7 +121,7 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
              if (log && std::strcmp(log, "all")) rt_log("disc: %s", it->path.c_str());
              f = std::fopen(it->path.c_str(), "rb");
          }
@@ -235,7 +252,7 @@ index 356b1e4..5ae4cf2 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..2a436ae 100644
+index f3b4379..2a311f3 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
 @@ -21,6 +21,7 @@
@@ -285,7 +302,183 @@ index f3b4379..2a436ae 100644
      for (; i + 8 <= n; i += 8) {
          uint64_t w;
          std::memcpy(&w, p + i, 8);
-@@ -794,7 +809,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+@@ -387,46 +402,117 @@ const uint8_t* fetch(uint32_t mode, int arr, int size, const uint8_t*& p, uint32
+     return host(virt(cp[0xA0 + arr] + idx * cp[0xB0 + arr] + sub));
+ }
+ 
+-uint8_t decode_vertices(const VtxFmt& f, const uint8_t* p, uint32_t count, GVtx* out) {
++// A vertex descriptor and format (VCD, VAT, matrix indices) compiled once into the list of what each vertex's bytes
++// hold, in stream order, with the destination in GVtx and the scale; the runtime then does no per-vertex decisions
++// about which attributes exist. Plans are cached by the registers that shape them (a few dozen in a match).
++struct DOp {
++    uint8_t mode, arr, fmt, n;      // 1 direct, 2 index8, 3 index16; array 0..11; component format; components
++    uint8_t col;                    // 0: floats, 1 + c: colour c
++    uint16_t dst;                   // byte offset in GVtx
++    uint16_t dsize;                 // direct size in the stream
++    uint32_t sub;                   // indexed: offset in the element (separate normal/binormal/tangent)
++    float sc;
++};
++struct Plan {
++    std::vector<DOp> ops;
++    std::vector<uint8_t> mtx;       // stream order: GVtx::mtx slots that have an index byte
++    GVtx tmpl;                      // defaults: matrix indices, white colours, zeros
++    uint8_t flags;
++    int vsize;
++};
++struct PlanKey {
++    uint32_t r[7];
++    bool operator==(const PlanKey& o) const { return std::memcmp(r, o.r, sizeof r) == 0; }
++};
++struct PlanKeyHash {
++    size_t operator()(const PlanKey& k) const {
++        uint64_t h = 0;
++        for (uint32_t v : k.r) h = (h ^ v) * 0x9E3779B97F4A7C15ull, h ^= h >> 31;
++        return (size_t)h;
++    }
++};
++
++Plan build_plan(const VtxFmt& f) {
++    Plan pl{};
++    pl.vsize = vertex_size(f);
+     uint32_t pos = f.lo >> 9 & 3, nrm = f.lo >> 11 & 3, col[2] = {f.lo >> 13 & 3, f.lo >> 15 & 3};
+-    uint8_t flags = (col[0] ? VTX_COL0 : 0) | (col[1] ? VTX_COL1 : 0) | (nrm ? VTX_NRM : 0) |
+-                    (nrm && f.nbt ? VTX_NBT : 0);
+-    int nsz = fmt_size(f.nrm_fmt);
++    pl.flags = (col[0] ? VTX_COL0 : 0) | (col[1] ? VTX_COL1 : 0) | (nrm ? VTX_NRM : 0) | (nrm && f.nbt ? VTX_NBT : 0);
++    for (int i = 0; i < 9; ++i) {
++        pl.tmpl.mtx[i] = f.mtx_default[i];
++        if (f.lo >> i & 1) pl.mtx.push_back((uint8_t)i);
++    }
++    std::memset(pl.tmpl.col, 255, sizeof pl.tmpl.col);     // a missing colour reads as white
++    auto add = [&](uint32_t mode, int arr, int fmt, int n, size_t dst, int esize, float sc, uint32_t sub = 0, int col_ = 0) {
++        DOp o{};
++        o.mode = (uint8_t)mode; o.arr = (uint8_t)arr; o.fmt = (uint8_t)fmt; o.n = (uint8_t)n; o.col = (uint8_t)col_;
++        o.dst = (uint16_t)dst; o.dsize = (uint16_t)(n * esize); o.sub = sub; o.sc = sc;
++        pl.ops.push_back(o);
++    };
++    if (pos) add(pos, 0, (int)f.pos_fmt, f.pos_n, offsetof(GVtx, pos), fmt_size(f.pos_fmt), f.pos_sc);
++    if (nrm) {
++        int nsz = fmt_size(f.nrm_fmt);
++        if (f.nbt && f.nidx3 && nrm != 1) {
++            size_t d[3] = {offsetof(GVtx, nrm), offsetof(GVtx, bin), offsetof(GVtx, tan)};
++            for (int j = 0; j < 3; ++j) add(nrm, 1, (int)f.nrm_fmt, 3, d[j], nsz, f.nrm_sc, (uint32_t)(j * 3 * nsz));
++        } else {
++            int n = f.nbt ? 3 : 1;      // nrm, bin, tan are consecutive floats in GVtx
++            add(nrm, 1, (int)f.nrm_fmt, 3 * n, offsetof(GVtx, nrm), nsz, f.nrm_sc);
++        }
++    }
++    for (int c = 0; c < 2; ++c)
++        if (col[c]) add(col[c], 2 + c, (int)f.col_fmt[c], 1, offsetof(GVtx, col) + 4 * c, col_size(f.col_fmt[c]), 1.0f, 0, 1 + c);
++    for (int t = 0; t < 8; ++t) {
++        uint32_t m = f.hi >> (2 * t) & 3;
++        if (m) add(m, 4 + t, (int)f.tc_fmt[t], f.tc_n[t], offsetof(GVtx, tc) + 8 * t, fmt_size(f.tc_fmt[t]), f.tc_sc[t]);
++    }
++    return pl;
++}
++
++const Plan& get_plan(int v) {
++    static std::unordered_map<PlanKey, Plan, PlanKeyHash> cache;
++    PlanKey k{{cp[0x50], cp[0x60], cp[0x70 + v], cp[0x80 + v], cp[0x90 + v], cp[0x30], cp[0x40]}};
++    auto it = cache.find(k);
++    if (it == cache.end()) it = cache.emplace(k, build_plan(vtx_fmt(v))).first;
++    return it->second;
++}
++
++inline void ld_comps(const uint8_t* q, float* d, int n, uint32_t fmt, float sc) {
++    switch (fmt) {
++    case 0: for (int i = 0; i < n; ++i) d[i] = q[i] * sc; break;
++    case 1: for (int i = 0; i < n; ++i) d[i] = (int8_t)q[i] * sc; break;
++    case 2: for (int i = 0; i < n; ++i) d[i] = be16(q + 2 * i) * sc; break;
++    case 3: for (int i = 0; i < n; ++i) d[i] = (int16_t)be16(q + 2 * i) * sc; break;
++    default:
++        for (int i = 0; i < n; ++i) { uint32_t u = be32(q + 4 * i); std::memcpy(&d[i], &u, 4); }
++    }
++}
++
++uint8_t decode_vertices(const Plan& pl, const uint8_t* p, uint32_t count, GVtx* out) {
++    const uint8_t* base[12];
++    uint32_t stride[12];
++    for (int a = 0; a < 12; ++a) { base[a] = host(virt(cp[0xA0 + a])); stride[a] = cp[0xB0 + a]; }
++    const DOp* ops = pl.ops.data();
++    const size_t nops = pl.ops.size();
+     for (uint32_t k = 0; k < count; ++k) {
+         GVtx& v = out[k];
+-        std::memset(&v, 0, sizeof v);
+-        for (int i = 0; i < 9; ++i) v.mtx[i] = (f.lo >> i & 1) ? *p++ : f.mtx_default[i];
+-        if (pos) {
+-            const uint8_t* q = fetch(pos, 0, f.pos_n * fmt_size(f.pos_fmt), p);
+-            for (int i = 0; i < f.pos_n; ++i) v.pos[i] = comp(q + i * fmt_size(f.pos_fmt), f.pos_fmt, f.pos_sc);
+-        }
+-        if (nrm) {
+-            float* dst[3] = {v.nrm, v.bin, v.tan};
+-            if (f.nbt && f.nidx3 && nrm != 1) {
+-                for (int j = 0; j < 3; ++j) {
+-                    const uint8_t* q = fetch(nrm, 1, 0, p, (uint32_t)(j * 3 * nsz));
+-                    for (int i = 0; i < 3; ++i) dst[j][i] = comp(q + i * nsz, f.nrm_fmt, f.nrm_sc);
+-                }
+-            } else {
+-                int n = f.nbt ? 3 : 1;
+-                const uint8_t* q = fetch(nrm, 1, 3 * n * nsz, p);
+-                for (int j = 0; j < n; ++j)
+-                    for (int i = 0; i < 3; ++i) dst[j][i] = comp(q + (j * 3 + i) * nsz, f.nrm_fmt, f.nrm_sc);
++        std::memcpy(&v, &pl.tmpl, sizeof v);
++        for (uint8_t m : pl.mtx) v.mtx[m] = *p++;
++        uint8_t* vb = reinterpret_cast<uint8_t*>(&v);
++        for (size_t i = 0; i < nops; ++i) {
++            const DOp& o = ops[i];
++            const uint8_t* q;
++            if (o.mode == 1) { q = p; p += o.dsize; }
++            else {
++                uint32_t idx;
++                if (o.mode == 2) idx = *p++;
++                else { idx = be16(p); p += 2; }
++                q = base[o.arr] + idx * stride[o.arr] + o.sub;
+             }
+-        }
+-        for (int c = 0; c < 2; ++c) {
+-            if (col[c]) read_col(fetch(col[c], 2 + c, col_size(f.col_fmt[c]), p), f.col_fmt[c], v.col[c]);
+-            else std::memset(v.col[c], 255, 4);    // a missing colour reads as white
+-        }
+-        for (int t = 0; t < 8; ++t) {
+-            uint32_t m = f.hi >> (2 * t) & 3;
+-            if (!m) continue;
+-            int cs = fmt_size(f.tc_fmt[t]);
+-            const uint8_t* q = fetch(m, 4 + t, f.tc_n[t] * cs, p);
+-            for (int i = 0; i < f.tc_n[t]; ++i) v.tc[t][i] = comp(q + i * cs, f.tc_fmt[t], f.tc_sc[t]);
++            if (o.col) read_col(q, o.fmt, vb + o.dst);
++            else ld_comps(q, reinterpret_cast<float*>(vb + o.dst), o.n, o.fmt, o.sc);
+         }
+     }
+-    return flags;
++    return pl.flags;
+ }
+ 
+ // ---- BP ----------------------------------------------------------------------------------------
+@@ -556,8 +642,8 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+     if (op >= 0x80 && op < 0xC0) {
+         if (n < 3) return 0;
+         uint32_t count = (uint32_t)p[1] << 8 | p[2];
+-        VtxFmt f = vtx_fmt(op & 7);
+-        size_t len = 3 + (size_t)count * vertex_size(f);
++        const Plan& pl = get_plan(op & 7);
++        size_t len = 3 + (size_t)count * pl.vsize;
+         if (n < len) return 0;
+         ++st.draws;
+         st.verts += count;
+@@ -586,10 +672,10 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+             uint8_t fl;
+             if (g_vperf_on) {
+                 auto t0 = std::chrono::steady_clock::now();
+-                fl = decode_vertices(f, p + 3, count, out);
++                fl = decode_vertices(pl, p + 3, count, out);
+                 g_vperf.vtx += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+             } else {
+-                fl = decode_vertices(f, p + 3, count, out);
++                fl = decode_vertices(pl, p + 3, count, out);
+             }
+             if (extend && rec[draw_hdr + 2] != fl) {      // other attributes: a draw of its own
+                 const uint8_t hdr[7] = {VC_DRAW, (uint8_t)(op & 0xF8), 0, 0, 0, 0, 0};
+@@ -794,7 +880,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
      held.push_back(h);
      if (cp_overflow()) {
          static bool told = false;
@@ -294,7 +487,7 @@ index f3b4379..2a436ae 100644
      }
      if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
  }
-@@ -874,3 +889,4 @@ void gx_report() {
+@@ -874,3 +960,4 @@ void gx_report() {
             (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
             (unsigned long long)st.readbacks);
  }

@@ -100,9 +100,15 @@ community, put them anywhere, set `FRD_RESCOMP`.
 | Folder | on | What | Needs |
 |---|---|---|---|
 | `10-prompt-fixes` | 1 | fixes a hint tag the game cannot resolve | nothing |
-| `20-hd-ui` | 0 | 243 menu/HUD textures from the 360 build, capped at 256 px | numpy, `X360_MISCTEX` |
+| `15-xbenjames-maps` | 0 | 30 SWBF1/SWBF2 maps in Instant Action (swap into planet slots) | `XB_PACKS`, 256 MiB MEM2 build |
+| `20-hd-ui` | 0 | 273 menu/HUD textures from the 360 build, up to 1024 px | numpy, `X360_MISCTEX`, 256 MiB MEM2 build |
+| `25-muted-blank-sounds` | 0 | 2,994 placeholder voice cues made silent | `ZAUGG_MODS` |
 | `30-fog-distance` | 0 | pushes the Wii fog back on 6 maps | `FRD_RESCOMP` |
+| `35-mustafar-water-fix` | 0 | removes the broken Mustafar water effect | `ZAUGG_MODS` |
+| `36-cloth-fix` | 0 | cloth of X1, Dooku, Lando; cutscene starfields | `ZAUGG_MODS`, `FRD_RESCOMP` |
 | `40-tree-lod` | 0 | Endor trees keep detailed models farther | `FRD_RESCOMP` |
+| `50-hd-ui-dolphin` | 0 | Dolphin HD PNG packs (UI, minimaps, health bars) matched to your textures by hash | numpy, Pillow, `ZAUGG_MODS` |
+| `55-music-clone-vo` | 0 | music on 15 maps, clone voice lines | `ZAUGG_MODS`, `FRD_RESCOMP` |
 | `60-bolt-range` | 0 | vehicle/turret bolts reach 400 m | `FRD_RESCOMP` |
 | `70-bf2-menu-sound` | 0 | the menu select sound becomes Battlefront II's menu accept sound | `SWBF2_LVL` |
 | `71-bf2-rifles` | 0 | the four infantry rifles take Battlefront II's rifle stats | `SWBF2_LVL`, `FRD_RESCOMP` |
@@ -129,16 +135,14 @@ string tables (`dump`, `set`, `build`; run it with no arguments for the usage).
 `tools/x2t_to_wit.py` converts the 360 build's UI textures to the Wii `.wit`
 format at the 360's resolution, for every UI texture whose 360 art matches the
 Wii art (a correlation test; it keeps the Wii texture class and skips art that
-differs). The mod builds it with a **256 px cap** (243 files, 3.4 MB).
+differs). The mod builds it with a **1024 px cap** (the GX limit; 273 files, 15 MB).
 
-Why 256: on our build memory is tight during a level load. Tested on Kashyyyk Instant Action
-loads: the full set capped at 1024 (273 files, 15 MB) crashed the level load 4 of 4 times (the
-first one inspected: a NULL write in `hkPoolMemory`, i.e. a failed allocation), the 512 cap (8.4 MB)
-crashed it 1 of 1 (NULL write in `CAnimTree::Load`), the 256 cap loaded and played (2 of 2). The same
-map without the mod loaded (2 of 2). Memory exhaustion is the likely cause, not a measured one. `HD_UI_MAX_SIDE=512` (or `--max-side`)
-overrides the cap if you want to try it with more memory (`WIIKIT_MEM2_SIZE`,
-`docs/upstream_wiikit.md` item 3). GX also limits a texture to 1024 x 1024
-(10-bit size fields), so no output is ever larger than that.
+Memory: with the old 64 MiB MEM2 the 1024 and 512 sets crashed the level load (4 of 4 and 1 of 1: NULL writes
+in `hkPoolMemory` / `CAnimTree::Load`), so the mod used a 256 px cap. After the move to a 256 MiB MEM2 the
+caps were re-tested with a scripted Hoth Instant Action match (menus, spawn menu, a few minutes of play, no
+other mod): the 1024 set loaded and ran with no fatal and no `memAlloc` failure (result table below), so
+1024 is the default now. `HD_UI_MAX_SIDE=512` (or `--max-side`) lowers it. On a build with less MEM2 use 256.
+GX also limits a texture to 1024 x 1024 (10-bit size fields), so no output is ever larger than that.
 
 The five textures over 1 MB that broke the logo on the PC executable
 (`bf_logo_alpha`, `title_screen_widescreen`, `map_coruscant_bg`, `cruiser_interior_map`,
@@ -170,6 +174,124 @@ and vanish mid-air. The mod raises `bulletExpireTime` (never the speed) so that
 speed x lifetime is 400 m, in `guninfomgr.war`; inherited values come from
 `templates.war`. A gameplay change, so it is off by default. `build.py` writes the 12 changes as
 `res_edits.tsv` rows (composable edits, below). `--range` changes the 400 (run it by hand: `FRD_RESCOMP=... python -I mods/60-bolt-range/build.py --data ... --out ... --range 300`).
+
+### 15-xbenjames-maps
+
+Installs the 30 Battlefront 1 / 2 maps that KadeFett (xbenjames) converted to the Wii format for the PC
+port, from **your own download** of the SWBF3-PC "packs" release (`Addon-*.zip`, GitHub
+`xbenjames/SWBF3-PC`, see "Where the packs come from"). Nothing of it is in this repository: `build.py`
+reads the zips, copies the 1,504 `Addon/` files (maps, level data, textures, sounds) into `disc/`,
+adds the map names and spawn-post names (203 strings) to the English `strings_global.bs`, and builds
+`data/bf/levelselect.res` from **your** stock file plus the pack's 30 level blocks.
+
+How a map becomes selectable. The Instant Action planet grid is a fixed set of entries of
+`levelselect.res` and has no way to list a new one (a new block with the right flags is read, but nothing
+shows it). So the mod **swaps** a stock planet entry for a pack map: the entry keeps its name and place and
+its block is replaced by the pack map's. `mods/15-xbenjames-maps/swap.ini` is the default set:
+
+    tatooine=bf1_tat2  hoth=bf1_hot1  endor=bf1_end1  bespin=bf1_bes2  yavin=bf1_yav1
+    kashyyyk=bf1_kas2  dantooine=bf1_nab1  dathomir=bf1_rhn1  mustafar=bf2_mus1  coruscant=bf2_cor1
+    cato=bf2_nab2  desolation=bf2_geo1  deathstar_conquest=bf2_dea1  star_destroyer_conquest=bf2_tan1
+    invisible_hand=bf2_pol1
+
+Pick "Hoth" in Instant Action and Battlefront 1's Hoth starts. Edit `swap.ini`, or set
+`XB_SWAP="hoth=bf1_geo1,..."`, to choose other pairs; all 30 blocks stay in the file (flags
+`|k_lsLocal|k_lsNetworked` added). The file is padded to 65,536 bytes so a later same-size rewrite stays valid.
+`build.py --only <map>` and `--levelselect-only` rebuild part of it.
+
+These maps are far bigger than the stock ones (`ob.war` 2 to 35 MB against at most 1.3 MB): on the old 64 MiB
+MEM2 build the background allocation failed (`bg.c:354`); with the 256 MiB MEM2 they load. Per-map results:
+
+| Map | Status |
+|---|---|
+| `bf1_bes1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf1_bes2` | loads and runs for the whole test, no crash; bots not judged |
+| `bf1_end1` | crashes (guest read outside memory) |
+| `bf1_geo1` | loads, bots fight (ticket counters rise), no crash |
+| `bf1_hot1` | loads, bots fight (ticket counters rise), no crash |
+| `bf1_kam1` | loads, crashes in the match (NULL read, ~2 min in) |
+| `bf1_kas1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf1_kas2` | loads and runs for the whole test, no crash; bots not judged |
+| `bf1_nab1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf1_nab2` | did not reach the level in the run (menu stall, 2 tries): untested |
+| `bf1_rhn1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf1_rhn2` | loads, crashes in the match (NULL read, ~2 min in) |
+| `bf1_tat1` | crashes while loading (read at 0x19A) |
+| `bf1_tat2` | loads, bots fight (ticket counters rise), no crash |
+| `bf1_yav1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf1_yav2` | loads, bots fight (ticket counters rise), no crash |
+| `bf2_cor1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf2_dag1` | crashes (guest read outside memory) |
+| `bf2_dea1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf2_fel1` | loads; the run hung before finishing (no fatal): unverified |
+| `bf2_geo1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf2_kam1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf2_kas2` | loads and runs for the whole test, no crash; bots not judged |
+| `bf2_mus1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf2_myg1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf2_nab2` | loads and runs for the whole test, no crash; bots not judged |
+| `bf2_pol1` | loads, crashes in the match (NULL read, ~2 min in) |
+| `bf2_tan1` | loads and runs for the whole test, no crash; bots not judged |
+| `bf2_tat3` | loads and runs for the whole test, no crash; bots not judged |
+| `bf2_uta1` | loads and runs for the whole test, no crash; bots not judged |
+
+Test: Instant Action through the swap, a scripted match of about 130 s per map, minimised window, own exe copy (256 MiB MEM2), one retry after a menu stall. "Bots fight" means the ticket counters of the montage frames rise (screenshots kept outside git). Not every map's bots were judged. The crashes are in the converted level data or the engine, not in the mod's installer; we did not debug them.
+
+
+### 25-muted-blank-sounds
+
+2,994 `.dsp` voice cues in the English sound set that the game has no real line for play a robot noise on
+the Wii build. The pack replaces them with silent files of the same name. `build.py` copies a file only if the
+same name exists in your DATA (all 2,994 did). Credit: Willco710 (choice of files), Major Murphy (script
+help).
+
+### 35-mustafar-water-fix
+
+Replaces `ob.war` and `rdata.war` of Mustafar's background (`bg/mus/mus_bg`) with the fixed pair
+from the pack. The build checks that the file sizes equal the stock sizes (only 1 and 1,342 bytes differ).
+The author is not named in the pack (Free Radical Archive).
+
+### 36-cloth-fix
+
+Fixes the cloth of X1, Count Dooku and Lando: 32 binary `.war` model files are copied, and `abmmgr.res`
+plus seven cutscene timelines (`cs*.res`) are **merged** into your own decompile (a three-way merge of
+your stock text, the text of earlier mods, and the pack's). The manager change is
+`maxPrograms` 122 to 188 and `maxProgramsWii` 64 to 188, which costs memory. Credit: Clonetrooper163.
+
+### 50-hd-ui-dolphin
+
+Reads three **Dolphin custom-texture packs** (`HD_user_interface.zip`, `r904_fixed_minimaps.zip`,
+`..._faithful_hpbars_v2.zip`) and writes Wii `.wit` textures. A Dolphin PNG is named
+`tex1_<w>x<h>_[m_]<xxh64>_<fmt>.png`: the hash is XXH64 of the **base-level bytes of the original texture**
+(format 14 = CMPR). The `.wit` files of the disc hold the same bytes, so `tools/dolphin_png.py` hashes every
+CMPR `.wit` of the matching size once (two planes for a texture with alpha), finds the file each PNG
+replaces, and writes the PNG into it (`tools/x2t_to_wit.py` encodes it) at the PNG's size, halved down to the
+cap if needed, keeping the original's class and mip count. Result on the three packs: 282 of 292 PNGs matched
+a file of the Wii game and 221 textures were written (several PNGs hit the same file). Three small `poi_*` bar textures do not
+parse and are skipped. XXH64 uses the `xxhash` package if installed, else a pure Python version (about 2
+minutes for the full index). Dolphin's textures are the same ones the 360 mod `20-hd-ui` covers in part:
+enable only one of the two, or the later number (50) wins file by file.
+
+Not built: the **Dynamic Input** glyph pack. It is an atlas of controller glyphs
+(`UniversalDIT_flat.json` holds the rectangles) that Dolphin draws in place of the Wii button images; using it
+needs a table "Wii button image -> Xbox glyph" that nobody has written, and `padbuttons.wit` (the hash
+verified by hand) is the texture it would go into.
+
+### 55-music-clone-vo
+
+Merges `sound.res` and `radiochattermgr.res`, and the level file of 15 maps (`setup/<map>/<map>.res`),
+from `Music_and_Clone_VO.zip` into your own decompile and compiles them: music for Conquest, Hunt and
+Heroes vs Villains and clone voice lines in the combat, spotted and grenade lists. 17 wars built.
+A recompiled level `.war` loses the shipped "Preload Entries" block; `--no-levels` leaves the 15 level
+files out (the sound manager parts only). Credit: unknown (ask the Free Radical Archive Discord).
+
+### Restored vehicles and melee classes (not built)
+
+These two packs ship whole decompiled `templates.res` pieces (units, vehicles, weapons). Our decompile
+is one 224,000-line `templates.res` and the `EmbeddedResCompiler_with_templates` package does not ship
+the template source tree the packs were built against, so a clean merge is not possible. The parts
+that live in managers (`hudmgr`, `guninfomgr`, vehicle descriptions) would be possible, but without the
+units they do nothing. Left for the owner of the template source.
 
 ### 90-example-string
 
@@ -207,7 +329,8 @@ grenade warning "Spread out!" of two speakers (`lines.tsv`):
 
 Both subtitles (`STR_SPEECH_MPL_122_CLNTR`, `_DRDTR`) become "Take cover!". It writes the whole
 `strings_global.bs`, as `90-example-string` does: with both on, the later folder (90) wins and
-73's subtitles are lost.
+73's subtitles are lost. With `25-muted-blank-sounds` on as well, 73 (the later folder) keeps its
+clone line; the other placeholders stay silent.
 
 ### 70-bf2-menu-sound and 71-bf2-rifles
 
@@ -263,10 +386,10 @@ values from the decompiled text and diffs them into rows), `71-bf2-rifles/build.
 `odf map`).
 
 If you must ship a whole `.res` file instead (a structural change rows cannot express):
-`Rescomp.decompile(war)` gives the text, you edit it, `Rescomp.compile(war, res, out)`
-writes the `.war` into `disc/`. Keep the edit small and check it by decompiling the result
-and diffing. Such a mod does not stack: edits of other mods to the same file are applied on
-top of the shipped one, and setup_run prints a warning.
+`Rescomp.decompile(war, stack=True)` gives the text as the earlier enabled mods' `disc/` left it
+(`MODS_PREV_DISC`), you edit it, `Rescomp.compile(war, res, out)` writes the `.war` into `disc/`.
+Keep the edit small and check it by decompiling the result and diffing. `res_edits.tsv` rows of
+any enabled mod are then applied on top of the last such file (setup_run says so).
 
 ## Results on our build
 
@@ -279,7 +402,9 @@ Tested with wiiboot (a copy of the 2026-12-06 build), scripted input like the re
 |---|---|
 | overlay + FST sizes | works: a replacement of another size (`90-example-string`, the main-menu hint 31 bytes longer) is read in full and drawn |
 | `10-prompt-fixes` | built, string file served on every boot; the training level itself was **not** played, so the Rancor hint is unverified in game |
-| `20-hd-ui` | 256 cap: title, menus, Instant Action map list, spawn menu and HUD draw, match loads (Kashyyyk, 2 of 2 reached); 512 and 1024 caps crash the level load (memory, above); the 640x360 logo draws |
+| `20-hd-ui` | 1024 cap on the 256 MiB MEM2 build: Hoth match loads and runs (x360 set at 1024 and 512, Dolphin set at 1024 and 512: 4 of 4, no fatal, no allocation failure); on the old 64 MiB build only 256 worked; the 640x360 logo draws |
+| `15-xbenjames-maps` | 31 map runs, see the map table; 23 load and run, 6 crash, 2 not concluded |
+| `25`, `35`, `36`, `50`, `55` | built from your packs and served (overlay reads in the log); 55 on Hoth with 25, 35, 36, 50 loads and plays with sound (142 of 174 s); the visual effect of 35, 36 and 50 was not compared before/after |
 | `30-fog-distance`, `40-tree-lod`, `60-bolt-range` | built; decompile-diff shows only the intended lines; served; Kashyyyk match loads and runs with all three. **No visual or in-play A/B was captured**: the scripted spawn looks at a hangar ceiling, so fog, tree LOD (Endor) and bolt range (needs a vehicle) are unverified |
 | `70-bf2-menu-sound` | (wiiboot of 2026-12-07, master with local changes) built from the BF2 PS2 disc; served; **plays**: an `WIIKIT_AXTRACE` run of the menu walk shows AX voice output equal, 4 samples at a time, to the new file's own decode at every menu A press (540 voice frames, `tools/convert/scripts/ax_match.py`), and the original sound nowhere |
 | `71-bf2-rifles` | (same build) built from the BF2 PS2 disc; decompile-diff shows only the 24 mapped lines; served; Instant Action match loads and plays with 70 and 71 on, no fatal log lines. Damage/rate in combat not measured |
@@ -299,8 +424,43 @@ Known problems of the base build that you will meet while testing (not caused by
   `10-prompt-fixes` would also show nothing) is not tested: only this one hint was seen.
 * A level load can still die in a Havok allocation (NULL write) when memory is short; see 20-hd-ui.
 
+## Where the packs come from
+
+The mods above read files you download yourself; nothing of them is committed. The folder is set with an
+environment variable and the zip is found by name below it.
+
+| Variable | What | Source |
+|---|---|---|
+| `FRD_RESCOMP` | `FrdEmbeddedResCompiler.exe` + `FrdEmbeddedResDecompiler.exe` | rcases, SWBF3 modding community |
+| `X360_MISCTEX` | `tex_xb_v7/misctex` | your own Xbox 360 copy |
+| `ZAUGG_MODS` | the Zaugg zips (`Muted_Blank_Sounds`, `mustafar_water_fix`, `r911_cloth_fix`, `HD_user_interface`, `r904_fixed_minimaps`, `_faithful_hpbars_v2`, `Music_and_Clone_VO`) | Free Radical Archive mod manifest of MichaelZaugg, `https://starwars.thinggoeserror.net/manifest.json` |
+| `XB_PACKS` | `Addon-*.zip` (the newest of each part) | `xbenjames/SWBF3-PC` releases |
+| `XB_SWAP` | optional, planet=map pairs | see 15-xbenjames-maps |
+| `HD_UI_MAX_SIDE`, `HD_MAX_SIDE` | texture size caps | default 1024 |
+
+## The main.dol data patch (not applied here)
+
+The map pack's `main.dol` differs from the stock DOL in 53 bytes. We never swap the DOL. For the native
+overrides: a halfword at VA `0x80662FB6` changes `0DEC` to `1494` (the word at `0x80662FB4` goes from
+`0x80080DEC` to `0x80081494`), and the strings at `0x80702D18` (21 bytes) and `0x80702D30` (30 bytes) are zeroed.
+
+## Credits
+
+| Work | Credit |
+|---|---|
+| Battlefront III (the game, the original SWBF1/SWBF2 maps) | Pandemic Studios, Lucasfilm |
+| Converted SWBF1/SWBF2 maps, level select data, PC port packs | KadeFett / xbenjames |
+| Muted_Blank_Sounds | Willco710 (files), Major Murphy (script) |
+| Cloth fix | Clonetrooper163 |
+| Faithful health bars | Keanine |
+| Dynamic Input textures (not built) | Venomalia (CC0) |
+| HD UI, fixed minimaps, Mustafar water fix, Music and clone VO | unknown: ask the Free Radical Archive Discord |
+| Dolphin texture naming and hash | the Dolphin emulator project |
+| Resource compiler / decompiler | rcases |
+| Mod host and manifest | MichaelZaugg, Free Radical Archive |
+| Mod system layout | modelled on swbes-recomp's MODDING.md |
+
 ## What is not modded here
 
-Textures by hash (Dolphin-style HD packs) have no mod folder yet: that needs a
-renderer feature (DESIGN.md, "Renderer option"). `.pak` archives are not in
+Dolphin-style HD packs are converted offline by `50-hd-ui-dolphin`; the Dynamic Input glyphs and the restored vehicles / melee classes are not built. `.pak` archives are not in
 the unpacked tree.
