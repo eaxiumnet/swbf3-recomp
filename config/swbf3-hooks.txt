@@ -26,3 +26,4 @@ MIXInit                      # A1: its table is sized for the voice count
 80485634   # OSSetPeriodicAlarm: the Remote speaker alarm is never armed; SWBF3_ALARMLOG
 80463AC8   # the Remote speaker alarm handler: a no-op (src/swbf3_layer.cpp)
 8014FC04   # melee_component_bf::vf43: W8, the hero moves relative to facing (src/swbf3_layer.cpp)
+8030676C   # GetButtonNumFromRuleName: the hero prompt's glyph (src/swbf3_layer.cpp)

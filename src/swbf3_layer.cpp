@@ -20,7 +20,7 @@
 #include <algorithm>
 
 namespace {
-PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_alloc, o_expalloc, o_periodic, o_melee_move;
+PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_alloc, o_expalloc, o_periodic, o_melee_move, o_rule_button;
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
 
 // SWBF3_GPWATCH=1: every 5 s, the engine's GP-position bookkeeping (803F1C74,
@@ -416,6 +416,22 @@ void install() {
         st32(flags, v & ~4u);
         o_melee_move(c);
         st32(flags, (ld32(flags) & ~4u) | (v & 4u));
+    });
+    // Blank hint icon: "Play as <hero>? [holocronSwitcherOn] to accept" is the
+    // PS3/360 string; the Wii mapper has no rule of that name (the Wii takes the
+    // hero through the holocron switcher: 1, then A), so
+    // CPlayerInputMapper::GetButtonNumFromRuleName (8030676C, (mapper, name) ->
+    // button or -1) found nothing and the glyph was empty. A miss on that name
+    // is asked again as "awarenessHolocronToggle" (the DOL's string at 80672A70).
+    o_rule_button = rt_override(0x8030676C, "GetButtonNumFromRuleName (holocronSwitcherOn -> the Wii's 1 button)", [](PPCContext& c) {
+        uint32_t mapper = c.r[3], name = c.r[4];
+        o_rule_button(c);
+        if ((int32_t)c.r[3] == -1 && name && guest_str(name) == "holocronSwitcherOn") {
+            c.r[3] = mapper; c.r[4] = 0x80672A70;
+            o_rule_button(c);
+            static bool said = false;
+            if (!said) { said = true; rt_log("hint: [holocronSwitcherOn] -> button %d", (int32_t)c.r[3]); }
+        }
     });
     if (const char* w = std::getenv("SWBF3_WATCH")) write_watch(w);
     if (std::getenv("SWBF3_MEMWATCH")) std::thread(mem_watch).detach();

@@ -19,3 +19,4 @@
 80485634=on   # OSSetPeriodicAlarm: the Remote speaker alarm (150 Hz) is never armed
 80463AC8=on   # the Remote speaker alarm handler: a no-op (second line)
 8014FC04=on   # W8: a saber hero on foot moves relative to its facing (locked on still circles)
+8030676C=on   # the hero prompt's [holocronSwitcherOn] glyph shows the Wii's 1 button

@@ -165,3 +165,16 @@ What the game reads, from its Wii rules (`playercontrols.res`), and the PC keys:
 
 All of it is rebindable in `config/keys.txt` (`Action 1..4`, `Twist Left/Right`, `Shake` and
 the Wii buttons).
+
+## Button icons in hints
+
+Hint strings name a control rule in brackets (`strings_global.bs`: "Play as %1?
+[holocronSwitcherOn] to accept"), and `CPlayerInputMapper::GetButtonNumFromRuleName`
+(8030676C) turns the rule into the button whose icon is drawn. The hero prompt is the
+PS3/360 string; the Wii mapper has no `holocronSwitcherOn` (on the Wii the hero is taken
+through the holocron switcher: 1, then A), so the icon was blank. Override 8030676C asks
+again for `awarenessHolocronToggle` (the Wii's 1 button; Q on the keyboard) when that
+name misses; it logs `hint: [holocronSwitcherOn] -> button N` the first time. Not yet
+seen in play (the prompt needs a hero earned in a match). Two more tags have no Wii
+rule and stay blank on purpose: `[evasive]` (on the Wii a Nunchuk roll: R + direction
+here) and `[toggleFlyMode]` (hover mode hints).
