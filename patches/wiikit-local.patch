@@ -205,7 +205,7 @@ index 356b1e4..5ae4cf2 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..5a56904 100644
+index f3b4379..2a436ae 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
 @@ -21,6 +21,7 @@
@@ -235,7 +235,27 @@ index f3b4379..5a56904 100644
  }
  
  // ---- the record ------------------------------------------------------------------------------
-@@ -794,7 +796,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+@@ -142,6 +144,19 @@ void flush(bool force) {
+ uint64_t hash_mem(const uint8_t* p, size_t n) {
+     uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+     size_t i = 0;
++    // four independent lanes first: one multiply chain was the game thread's
++    // top cost (textures are hashed again after each GXInvalidateTexAll)
++    if (n >= 32) {
++        uint64_t l[4] = {h, h ^ 0xC2B2AE3D27D4EB4Full, h ^ 0x165667B19E3779F9ull, h ^ 0x27D4EB2F165667C5ull};
++        for (; i + 32 <= n; i += 32)
++            for (int k = 0; k < 4; ++k) {
++                uint64_t w;
++                std::memcpy(&w, p + i + 8 * k, 8);
++                l[k] = (l[k] ^ w) * 0xFF51AFD7ED558CCDull;
++                l[k] ^= l[k] >> 29;
++            }
++        h = l[0] ^ (l[1] * 3) ^ (l[2] * 5) ^ (l[3] * 7);
++    }
+     for (; i + 8 <= n; i += 8) {
+         uint64_t w;
+         std::memcpy(&w, p + i, 8);
+@@ -794,7 +809,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
      held.push_back(h);
      if (cp_overflow()) {
          static bool told = false;
@@ -244,7 +264,7 @@ index f3b4379..5a56904 100644
      }
      if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
  }
-@@ -874,3 +876,4 @@ void gx_report() {
+@@ -874,3 +889,4 @@ void gx_report() {
             (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
             (unsigned long long)st.readbacks);
  }
@@ -380,7 +400,7 @@ index daf73d5..bfe4591 100644
  // A block the AI DMA starts playing: frames of big-endian 16-bit stereo,
  // right then left, as the Wii's AI reads them.
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..cadabd0 100644
+index 8fa3ddb..b9711a7 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
 @@ -1046,6 +1046,8 @@ struct Binding { SDL_Scancode key; uint32_t mouse; uint32_t bits; bool shake; bo
@@ -449,6 +469,15 @@ index 8fa3ddb..cadabd0 100644
  }
  ClassicState video_classic(int chan) {
      std::lock_guard<std::mutex> lk(pad_mx);
+@@ -1711,6 +1741,8 @@ void video_run(const char* title) {
+     int w0 = opt.window_w ? opt.window_w : (opt.widescreen ? 1280 : 960), h0 = opt.window_h ? opt.window_h : 720;
+     SDL_WindowFlags wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
+     if (opt.fullscreen) wflags |= SDL_WINDOW_FULLSCREEN;
++    // scripted test runs: a window that never takes the keyboard focus
++    if (getenv("WIIKIT_NOFOCUS")) wflags |= SDL_WINDOW_NOT_FOCUSABLE;
+     win = SDL_CreateWindow(title, w0, h0, wflags);
+     if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
+     SDL_GLContext ctx = SDL_GL_CreateContext(win);
 diff --git a/runtime/video.h b/runtime/video.h
 index 3853216..9484f31 100644
 --- a/runtime/video.h

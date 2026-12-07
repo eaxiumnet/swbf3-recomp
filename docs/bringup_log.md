@@ -45,9 +45,9 @@ looks up), `SWBF3_RESLOG=1` (fileRead and resource relocation),
   `sys\main.dol` sha256 is `3fe05360...`, the same as our input.
 * No boot ROM fonts and no `dsp_coef.bin` (none on this machine; wiiboot logs
   it and goes on: no OSLoadFont text, linear audio resampling).
-* MEM2: the console's 64 MiB (wiikit's default). The patch makes it a build
-  macro (`WIIKIT_MEM2_SIZE`) so 256 MiB is one define away if the game ever
-  runs out; it has not.
+* MEM2: 256 MiB since B13 (the console has 64 MiB). The patch makes it a build
+  macro (`WIIKIT_MEM2_SIZE`), set from CMake's `SWBF3_MEM2_SIZE`: level loads
+  ran the game heap dry at 64 MiB.
 
 ## Blockers met and fixed, in order
 
@@ -239,6 +239,47 @@ of each held burst, so the CPU writing over the ring does not lose it).
 freeze in 9 menu walks (6 to the Instant Action dialog, 3 full matches). Open question: why
 the engine gets a lap ahead here at all (on the console its GP would have
 drained earlier; a hint that the breakpoint/token timing still differs).
+
+## B13: level loads crash: the game heap runs dry (MEM2 now 256 MiB)
+
+Repro (deterministic enough to count): a fresh NAND with profile "A", then
+Play -> Story -> Prologue by script (pointer at -0.41,-0.56 on the Story
+screen). With the console's 64 MiB MEM2, 9 of the 13 runs that reached the
+load crashed on the hyperspace screen: a guest write at 0x410 in
+`CAnimTree::sub_8022C6EC`, or at 0 in `hkPoolMemory::vf01` (Havok). Both
+are NULL allocations used unchecked: the layer now logs every failed
+`memAlloc` (its allocator, 803A3134) and `MEMAllocFromExpHeapEx`, and the
+first crash logged `memAlloc: 17472 bytes from heap 0 failed
+(CAnimTree.cpp:4030)`, i.e. a NULL bump buffer + 9 nodes of 0x70 + 0x20.
+
+`SWBF3_MEMWATCH=1` (2 s log of the engine's heap records at 8082CC98 and
+the MEM1 expanded heap at *(80971318+0x78)): the root heap `all_root`
+starts with 16.4 MB free and falls to 0.8 MB during the Prologue load; the
+MEM1 heap drops to a few hundred bytes (its misses fall back to root, by
+design, 803F0E68). Whether a run crashes depends on load order (timing).
+The root heap is what is left of the MEM2 arena when the engine starts
+(803F0E14: `OSGetMEM2ArenaHi - Lo`, its 128 MB request ignored), so more
+MEM2 is more root heap with no game change. The only 0x94000000 reference
+in the DOL is the OS BAT setup (`ConfigMEM2_112MB`), unused here.
+
+Fix: `SWBF3_MEM2_SIZE` (CMake, default 0x10000000) sets wiikit's
+`WIIKIT_MEM2_SIZE`. With 128 MiB: 10 of 12 Prologue loads reached the
+level, no crash (root ends with 66 MB free); one run stalled on the
+loading screen (below), one missed a menu. With 256 MiB: see the commit.
+Smoke (Instant Action) passes. Why the console fits in 64 MiB is not
+known (the same load needs ~16 MB of root there too, or less is taken
+before the engine starts); not a corruption: the heaps' contents look sane.
+
+Tested and ruled out: the Remote speaker alarm (SWBF3-PC 0.4.4's lead).
+The game arms it (`OSSetPeriodicAlarm` at 80462498, 405000 ticks = 150 Hz,
+handler 80463AC8: per channel `AXRmtGetSamples`, encode, `WPADSendStreamData`).
+Skipping it (override 80463AC8, kept on: there is no speaker) left the
+crash rate unchanged at 64 MiB (2 of 4). `SWBF3_ALARMLOG=1` lists periodic alarms.
+
+Open: a stall on the hyperspace screen (1 in 12 at 128 MiB, game still
+presenting, no disc reads after "Loading detail geom"); not caught with
+logs yet (4 runs with `SWBF3_DVDLOG`/`SWBF3_GPWATCH` all loaded).
+`WIIKIT_NOFOCUS=1` opens the window without taking focus (scripted runs).
 
 ## Dev preview (playable build)
 
