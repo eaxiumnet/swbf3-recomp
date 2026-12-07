@@ -20,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import mods as modlib  # noqa: E402
 import res_edits  # noqa: E402
+import string_edits  # noqa: E402
 
 
 def main():
@@ -61,6 +62,7 @@ def main():
         prev.append(m.disc)
     modlib.apply(mods, ext)
     res_edits.apply_all(mods, a.data, ext)   # .res edits of all enabled mods, one compile per manager
+    string_edits.apply_all(mods, a.data, ext)   # string table edits of all enabled mods, one write per table
     subprocess.check_call([sys.executable, os.path.join(HERE, "make_fst.py"), ext])
 
 

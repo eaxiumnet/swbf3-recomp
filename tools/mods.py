@@ -4,6 +4,7 @@
     mods/<NN-name>/disc/...    files that replace (or add to) the game's files/ tree
     mods/<NN-name>/build.py    optional: makes disc/ (and res_edits.tsv) from the user's own game data
     mods/<NN-name>/res_edits.tsv   optional, written by build.py: .res field edits (tools/res_edits.py)
+    mods/<NN-name>/string_edits.tsv  optional (committed, or written by build.py): string table edits (tools/string_edits.py)
     mods/local.ini             optional, git-ignored: [mods] <folder>=1|0 overrides `on`
 
 docs/MODDING.md is the user's guide. Mods apply in folder-name order, a later mod
@@ -35,9 +36,10 @@ class Mod:
         self.disc = os.path.join(path, "disc")
         self.build_py = os.path.join(path, "build.py")
         self.edits = os.path.join(path, "res_edits.tsv")
+        self.string_edits = os.path.join(path, "string_edits.tsv")
 
     def built(self):
-        return os.path.isfile(self.edits) or (os.path.isdir(self.disc) and any(f for _, _, f in os.walk(self.disc)))
+        return os.path.isfile(self.edits) or os.path.isfile(self.string_edits) or (os.path.isdir(self.disc) and any(f for _, _, f in os.walk(self.disc)))
 
 
 def discover(mods_dir=DEFAULT_DIR, enable=(), disable=()):
@@ -68,8 +70,9 @@ def build(mod, data, prev=()):
     if not os.path.isfile(mod.build_py):
         return True
     shutil.rmtree(mod.disc, ignore_errors=True)
-    if os.path.isfile(mod.edits):
-        os.remove(mod.edits)
+    for f in (mod.edits, mod.string_edits):   # tables a build.py writes; a mod with build.py never commits them
+        if os.path.isfile(f):
+            os.remove(f)
     env = dict(os.environ, MODS_PREV_DISC=os.pathsep.join(prev))   # earlier enabled mods (tools/frdres.py merges onto them)
     r = subprocess.run([sys.executable, "-I", mod.build_py, "--data", data, "--out", mod.disc], env=env)
     return r.returncode == 0
@@ -93,6 +96,8 @@ def apply(mods, extract):
         n = 0
         if os.path.isfile(m.edits):
             print(f"mod {m.folder} ({m.name}): .res edits from res_edits.tsv")
+        if os.path.isfile(m.string_edits):
+            print(f"mod {m.folder} ({m.name}): string edits from string_edits.tsv")
         for root, _, names in os.walk(m.disc):
             for f in names:
                 src = os.path.join(root, f)

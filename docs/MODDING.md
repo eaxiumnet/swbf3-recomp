@@ -126,8 +126,8 @@ were made for a mouse and keyboard and would be **wrong** here, so they were not
 ported. What was checked: every `[tag]` in the English tables against the game's
 action names (`templates.war`, `main.dol`). One tag is undefined: `[primaryFire]`
 in the Tatooine training's Rancor hint (the other hint of the same fight uses
-`[secondaryFire]`); the mod makes it `[weaponFire]`. `edits.tsv` holds the change
-(file, key, new text); add rows for more. `tools/bs_strings.py` reads and edits the
+`[secondaryFire]`); the mod makes it `[weaponFire]`. `string_edits.tsv` holds the change
+(file, key, new text; composable string edits, below); add rows for more. `tools/bs_strings.py` reads and edits the
 string tables (`dump`, `set`, `build`; run it with no arguments for the usage).
 
 ### 20-hd-ui
@@ -181,7 +181,8 @@ Installs the 30 Battlefront 1 / 2 maps that KadeFett (xbenjames) converted to th
 port, from **your own download** of the SWBF3-PC "packs" release (`Addon-*.zip`, GitHub
 `xbenjames/SWBF3-PC`, see "Where the packs come from"). Nothing of it is in this repository: `build.py`
 reads the zips, copies the 1,504 `Addon/` files (maps, level data, textures, sounds) into `disc/`,
-adds the map names and spawn-post names (203 strings) to the English `strings_global.bs`, and builds
+writes the map names and spawn-post names (203 strings) as `string_edits.tsv` rows for the English
+`strings_global.bs` (they stack with other mods' string edits), and builds
 `data/bf/levelselect.res` from **your** stock file plus the pack's 30 level blocks.
 
 How a map becomes selectable. The Instant Action planet grid is a fixed set of entries of
@@ -295,9 +296,8 @@ units they do nothing. Left for the owner of the template source.
 
 ### 90-example-string
 
-A 20-line template: reads a string table from DATA, changes one string, writes
-it to `disc/`. It changes the main menu hint to a longer text, which also proves
-that a replacement of a different size works.
+The smallest string mod: `mod.ini` and a one-row `string_edits.tsv` that changes the main menu
+hint to a longer text (which also proves that a replacement of a different size works).
 
 ### 72-es-sounds
 
@@ -327,9 +327,8 @@ grenade warning "Spread out!" of two speakers (`lines.tsv`):
 * battle droid `mpl_122_drdtr.dsp` (a real recording): BF2's droid `cis1_inf_chatter_grenade__2`
   ("Take cover!"), matched to the original's loudness (limited by the peak: 4 dB quieter).
 
-Both subtitles (`STR_SPEECH_MPL_122_CLNTR`, `_DRDTR`) become "Take cover!". It writes the whole
-`strings_global.bs`, as `90-example-string` does: with both on, the later folder (90) wins and
-73's subtitles are lost. With `25-muted-blank-sounds` on as well, 73 (the later folder) keeps its
+Both subtitles (`STR_SPEECH_MPL_122_CLNTR`, `_DRDTR`) become "Take cover!" (`string_edits.tsv`
+rows, so they stack with other string mods). With `25-muted-blank-sounds` on as well, 73 (the later folder) keeps its
 clone line; the other placeholders stay silent.
 
 ### 70-bf2-menu-sound and 71-bf2-rifles
@@ -356,6 +355,26 @@ all 36 edits.
 3. `py -3.13 tools/setup_run.py --data ... --run ... --enable NN-name --build`,
    then run wiiboot (`tools/play.sh`) with `WIIKIT_DISCLOG=1` and look for
    `disc: extract/overlay/files/<your path>`.
+
+### Composable string edits (`string_edits.tsv`)
+
+String mods do not ship whole `strings_*.bs` tables either (two would replace each other). A mod lists
+its changes in `mods/NN-name/string_edits.tsv`, tab-separated, either committed (fixed text, as in
+`10-prompt-fixes` and `90-example-string`) or written by `build.py` (git-ignored; a mod with a
+`build.py` gets the file deleted before each build, so it must write it):
+
+```
+file	key	text
+strings_global.bs	STR_HINT_PLAY	Start playing Battlefront III. (this line comes from a mod)
+strings_global.bs	0xaac37a92	Take cover!
+```
+
+`file` is a table in `strings_wi_v12/english`, `key` a `STR_` id, `0x` hash or entry index; a key
+the table lacks is added. Text escapes: `
+`, `	`, `\`. `setup_run.py` collects every enabled
+mod's rows in folder order (a later mod wins on the same key; the log says so) and writes each
+table once into the overlay, on top of a whole table an enabled mod's `disc/` ships, if any.
+Code: `tools/string_edits.py` (`python tools/string_edits.py <DATA>` runs its self-test).
 
 ### Composable `.res` edits (`res_edits.tsv`)
 

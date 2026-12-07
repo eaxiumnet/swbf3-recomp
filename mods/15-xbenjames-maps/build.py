@@ -6,8 +6,8 @@ Nothing of the pack is stored in this repository. The newest upload of each asse
 below; an older variant is used with a warning). Files under `Addon/` are copied to disc/ with the same path
 (models, terrain, textures, descriptors, nav, minimaps, sarlacc). Two things are made, not copied:
   * data/bf/levelselect.res: the user's own loose file plus the pack's 30 new `levelselect` blocks;
-  * the 30 level names and spawn-post names (209 strings) from the pack's bf2maps/*_map.txt, added to the
-    English strings_global.bs (the pack leaves them to the PC port's runtime).
+  * the 30 level names and spawn-post names (209 strings) from the pack's bf2maps/*_map.txt, as rows of
+    string_edits.tsv for the English strings_global.bs (the pack leaves them to the PC port's runtime).
 Credit: KadeFett / xbenjames (the conversion and packs), Pandemic / Lucasfilm (the original maps).
 """
 import argparse
@@ -130,12 +130,9 @@ with open(dst, "wb") as f:
     f.write((txt + " " * (65535 - len(txt)) + "\n").encode("latin-1"))
 print(len(keep), "unswapped levelselect blocks added")
 
-# strings
-src = os.path.join(a.data, "files", "assets", "bf", "strings_wi_v12", "english", "strings_global.bs")
-b = bs_strings.Bs(open(src, "rb").read())
-for k, v in sorted(names.items()):
-    b.add_text(k, v)
-dst = os.path.join(out, "assets", "bf", "strings_wi_v12", "english", "strings_global.bs")
-os.makedirs(os.path.dirname(dst), exist_ok=True)
-open(dst, "wb").write(b.build())
+# strings: rows for setup_run's string edits (tools/string_edits.py), so other mods' string edits stack
+with open(os.path.join(HERE, "string_edits.tsv"), "w", encoding="utf-8") as f:
+    f.write("file\tkey\ttext\n")
+    for k, v in sorted(names.items()):
+        f.write(f"strings_global.bs\t{k}\t{bs_strings.esc(v)}\n")
 print(len(names), "strings added")

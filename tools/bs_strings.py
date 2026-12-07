@@ -81,7 +81,7 @@ def load_ids(path):
 
 
 def esc(s):
-    return s.replace("\\", "\\\\").replace("\t", "\t").replace("\n", "\n").replace("\r", "\r")
+    return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
 
 
 def unesc(s):

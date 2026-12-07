@@ -43,8 +43,10 @@ level of real lines of the same speaker).
    applies a fixed gain.
 4. `dsp encode --like <target>`: resampled to the target's rate (22,050 Hz for VO), the
    target's loop flag and 32-byte padding.
-5. `--text`: every entry of every `strings_*.bs` whose sound is that line gets the new text;
-   each changed table is written whole into `--out`.
+5. `--text`: every entry of every `strings_*.bs` whose sound is that line gets the new text, as
+   rows (file, `0x` hash, text) appended to the mod's `string_edits.tsv` (`--string-edits`; default
+   next to `--out`). `setup_run.py` applies all mods' rows to one copy of each table, so subtitle
+   changes of several mods stack (`docs/MODDING.md`, "Composable string edits").
 
 Length may differ from the original (the game plays the file it finds; the 0.7 s BF2 line
 replaced a 3.4 s one without trouble).
@@ -52,8 +54,7 @@ replaced a 3.4 s one without trouble).
 ## Rules and limits
 
 * Output goes to the mod's `disc/`; DATA is never written. Do not commit the WAV or the output.
-* A `.bs` is replaced whole: two mods that write the same table (e.g. `strings_global.bs` from
-  73 and `90-example-string`) do not merge; the later folder wins.
+* Two mods that change the same line: the later folder wins, for the sound and for the subtitle.
 * TTS or recordings of real people: only use voices you have the right to use.
 * Input other than 16-bit PCM: convert first (`ffmpeg -i IN -c:a pcm_s16le OUT.wav`).
 

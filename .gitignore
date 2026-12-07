@@ -22,3 +22,6 @@ mods/local.ini
 *.exe
 mods/*/convert.log
 mods/*/res_edits.tsv
+mods/*/string_edits.tsv
+!mods/10-prompt-fixes/string_edits.tsv
+!mods/90-example-string/string_edits.tsv

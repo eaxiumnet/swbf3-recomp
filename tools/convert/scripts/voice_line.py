@@ -12,9 +12,9 @@
    (peak at most -1 dBFS). `--level-from` matches other lines' level instead (for a placeholder
    target). `--gain N` applies N dB instead.
 4. `dsp encode --like <target>`: resampled to the target's rate, same loop flag and padding.
-5. Subtitle: every strings_*.bs entry (strings_wi_v12/english) whose sound is <line> gets --text,
-   written as a whole .bs into --out. Two mods that write the same .bs replace each other
-   (the later folder wins), so keep one string mod per table or merge the edits.
+5. Subtitle: every strings_*.bs entry (strings_wi_v12/english) whose sound is <line> gets --text, as
+   rows (file, 0xHASH, text) of the mod's string_edits.tsv; setup_run applies all mods' rows to one
+   copy of each table (tools/string_edits.py), so subtitle edits of several mods stack.
 
 Writes into --out only; DATA is read-only. Needs the dsp converter (convtools.tool).
 """
@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", ".."))
 import convtools as ct  # noqa: E402
-from bs_strings import Bs  # noqa: E402  (tools/bs_strings.py)
+from bs_strings import Bs, esc  # noqa: E402  (tools/bs_strings.py)
 
 SND = "assets/bf/sound_wi_v6"
 STR = "assets/bf/strings_wi_v12/english"
@@ -93,80 +93,115 @@ def trim(s, rate):
     return s[max(0, idx[0] - pad):idx[-1] + pad + 1]
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--data", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--line", required=True, help="SWBF3 line name (english/<line>.dsp) or a path under sound_wi_v6/")
-    ap.add_argument("--wav", required=True)
-    ap.add_argument("--text", help="new subtitle for every string entry that plays this line")
-    ap.add_argument("--gain", default="auto")
-    ap.add_argument("--level-from", help="line(s) whose loudness to match instead of the target's (comma list;"
-                    " for placeholder targets: real lines of the same speaker)")
-    ap.add_argument("--no-trim", action="store_true")
-    a = ap.parse_args()
+def rel_of(line):
+    return line if "/" in line else f"english/{line}.dsp"
 
-    rel = a.line if "/" in a.line else f"english/{a.line}.dsp"
-    name = os.path.splitext(os.path.basename(rel))[0]
-    ref = os.path.join(a.data, "files", *SND.split("/"), *rel.split("/"))
-    if not os.path.isfile(ref):
-        sys.exit(f"{ref} missing")
-    dsp = ct.tool("dsp")
-    tmp = tempfile.mkdtemp(prefix="voice_line_")
-    ref_wav = os.path.join(tmp, "ref.wav")
-    ct.run(dsp, "decode", ref, ref_wav)
-    rrate, r = read_wav(ref_wav)
-    level = active_rms(r, rrate)
-    if a.level_from:
-        lv = []
-        for other in a.level_from.split(","):
-            orel = other if "/" in other else f"english/{other}.dsp"
-            ow = os.path.join(tmp, "lvl.wav")
-            ct.run(dsp, "decode", os.path.join(a.data, "files", *SND.split("/"), *orel.split("/")), ow)
-            orate, o = read_wav(ow)
-            lv.append(active_rms(o, orate))
-        level = math.sqrt(sum(x * x for x in lv) / len(lv))
-        print(f"level from {a.level_from}: active RMS {db(level):.1f} dBFS")
-    rate, s = read_wav(a.wav)
-    if not a.no_trim:
+
+def src_of(data, line):
+    p = os.path.join(data, "files", *SND.split("/"), *rel_of(line).split("/"))
+    if not os.path.isfile(p):
+        sys.exit(f"{p} missing")
+    return p
+
+
+def decode(data, line, tmp):
+    w = os.path.join(tmp, "dec.wav")
+    ct.run(ct.tool("dsp"), "decode", src_of(data, line), w)
+    return read_wav(w)
+
+
+def level_of(data, lines, tmp):
+    """Active RMS (linear) over one or more SWBF3 lines."""
+    lv = [active_rms(s, rate) for rate, s in (decode(data, x, tmp) for x in lines)]
+    return math.sqrt(sum(x * x for x in lv) / len(lv))
+
+
+def replace(data, out, line, wav, level=None, gain="auto", trim_ends=True, tmp=None):
+    """Encode `wav` as SWBF3 `line` into the disc folder `out`. level: active RMS to match (default: the line's own)."""
+    tmp = tmp or tempfile.mkdtemp(prefix="voice_line_")
+    rrate, r = decode(data, line, tmp)
+    if level is None:
+        level = active_rms(r, rrate)
+    rate, s = read_wav(wav)
+    if trim_ends:
         s = trim(s, rate)
     peak = max(1, max(abs(v) for v in s))
-    if a.gain == "auto":
+    if gain == "auto":
         g = level / max(active_rms(s, rate), 1e-9)
         lim = 32768 * 10 ** (-1 / 20) / peak
         if g > lim:
             print(f"gain limited by the peak: {20 * math.log10(g):+.1f} dB -> {20 * math.log10(lim):+.1f} dB")
             g = lim
     else:
-        g = 10 ** (float(a.gain) / 20)
+        g = 10 ** (float(gain) / 20)
     s2 = [max(-32768, min(32767, round(v * g))) for v in s]
-    print(f"target {rel}: {len(r) / rrate:.2f} s at {rrate} Hz, active RMS {db(active_rms(r, rrate)):.1f} dBFS")
-    print(f"input  {a.wav}: {len(s) / rate:.2f} s at {rate} Hz, gain {20 * math.log10(g):+.1f} dB "
-          f"-> active RMS {db(active_rms(s2, rate)):.1f} dBFS, peak {db(max(abs(v) for v in s2)):.1f} dBFS")
+    print(f"{line}: {os.path.basename(wav)} {len(s) / rate:.2f} s at {rate} Hz, gain {20 * math.log10(g):+.1f} dB "
+          f"-> active RMS {db(active_rms(s2, rate)):.1f} dBFS (want {db(level):.1f}), peak {db(max(abs(v) for v in s2)):.1f} dBFS")
     mid = os.path.join(tmp, "in.wav")
     write_wav(mid, rate, s2)
-    dst = os.path.join(a.out, *SND.split("/"), *rel.split("/"))
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    ct.run(dsp, "encode", mid, dst, "--like", ref)
+    encode(data, out, line, mid)
 
-    if a.text is not None:
-        sdir = os.path.join(a.data, "files", *STR.split("/"))
-        hits = 0
+
+def mute(data, out, line, tmp=None):
+    """Replace `line` with 50 ms of silence (like 25-muted-blank-sounds)."""
+    tmp = tmp or tempfile.mkdtemp(prefix="voice_line_")
+    mid = os.path.join(tmp, "silence.wav")
+    write_wav(mid, 22050, [0] * 1102)
+    encode(data, out, line, mid)
+
+
+def encode(data, out, line, wav):
+    dst = os.path.join(out, *SND.split("/"), *rel_of(line).split("/"))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    ct.run(ct.tool("dsp"), "encode", wav, dst, "--like", src_of(data, line))
+
+
+_tables = {}
+
+
+def subtitle_rows(data, line, text):
+    """string_edits.tsv rows (file, 0xHASH, text) for every string entry that plays `line`."""
+    name = os.path.splitext(os.path.basename(rel_of(line)))[0].lower()
+    sdir = os.path.join(data, "files", *STR.split("/"))
+    if not _tables:
         for fn in sorted(os.listdir(sdir)):
-            if not fn.startswith("strings_") or not fn.endswith(".bs"):
-                continue
-            b = Bs(open(os.path.join(sdir, fn), "rb").read())
-            idx = [i for i, e in enumerate(b.ents) if b.cstr(e[2]).decode("latin-1").lower() == name.lower()]
-            for i in idx:
-                print(f"subtitle {fn} #{i}: {b.text(i)!r} -> {a.text!r}")
-                b.set_text(i, a.text)
-            if idx:
-                hits += len(idx)
-                out = os.path.join(a.out, *STR.split("/"), fn)
-                os.makedirs(os.path.dirname(out), exist_ok=True)
-                open(out, "wb").write(b.build())
-        if not hits:
-            print(f"no string entry plays {name}; subtitle unchanged")
+            if fn.startswith("strings_") and fn.endswith(".bs"):
+                b = Bs(open(os.path.join(sdir, fn), "rb").read())
+                for h, e in zip(b.hashes, b.ents):
+                    _tables.setdefault(b.cstr(e[2]).decode("latin-1").lower(), []).append((fn, f"0x{h:08x}"))
+    return [(fn, key, text) for fn, key in _tables.get(name, [])]
+
+
+def write_rows(path, rows):
+    new = not os.path.isfile(path)
+    with open(path, "a", encoding="utf-8") as f:
+        if new:
+            f.write("file\tkey\ttext\n")
+        for fn, key, text in rows:
+            f.write(f"{fn}\t{key}\t{esc(text)}\n")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split(chr(10))[0])
+    ap.add_argument("--data", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--line", required=True, help="SWBF3 line name (english/<line>.dsp) or a path under sound_wi_v6/")
+    ap.add_argument("--wav", required=True)
+    ap.add_argument("--text", help="new subtitle for every string entry that plays this line")
+    ap.add_argument("--string-edits", help="table the subtitle rows are appended to (default: string_edits.tsv next to --out)")
+    ap.add_argument("--gain", default="auto")
+    ap.add_argument("--level-from", help="line(s) whose loudness to match instead of the target's (comma list;"
+                    " for placeholder targets: real lines of the same speaker)")
+    ap.add_argument("--no-trim", action="store_true")
+    a = ap.parse_args()
+    tmp = tempfile.mkdtemp(prefix="voice_line_")
+    level = level_of(a.data, a.level_from.split(","), tmp) if a.level_from else None
+    replace(a.data, a.out, a.line, a.wav, level, a.gain, not a.no_trim, tmp)
+    if a.text is not None:
+        rows = subtitle_rows(a.data, a.line, a.text)
+        path = a.string_edits or os.path.join(os.path.dirname(os.path.abspath(a.out)), "string_edits.tsv")
+        write_rows(path, rows)
+        print(f"{len(rows)} subtitle row(s) -> {path}" if rows else f"no string entry plays {a.line}; subtitle unchanged")
 
 
 if __name__ == "__main__":
