@@ -14,3 +14,10 @@ __pycache__/
 deps/
 # the play folder tools/run.ps1 makes (copies of your disc system files, NAND saves)
 run/
+
+# Mods: the built files come from the user's own game data
+mods/*/disc/
+mods/*/work/
+mods/local.ini
+*.exe
+mods/*/convert.log

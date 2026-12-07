@@ -32,6 +32,23 @@ index db1b158..5642c93 100644
                  data = name.startswith("@")
                  name = name.lstrip("@")
                  s = by_name.get(name)
+diff --git a/runtime/ax.cpp b/runtime/ax.cpp
+index dc97745..5b388c8 100644
+--- a/runtime/ax.cpp
++++ b/runtime/ax.cpp
+@@ -646,6 +646,12 @@ bool ax_load_coefs(const char* dir) {
+     return true;
+ }
+ 
++// A port's own polyphase table (4 tables x 128 phases x 4 taps, Q15) in place of dsp_coef.bin.
++void ax_set_coefs(const int16_t* c) {
++    std::memcpy(coefs, c, sizeof coefs);
++    have_coefs = true;
++}
++
+ // One command list (the micro-code's "0xBABE" task): runs to the END command.
+ void ax_command_list(uint32_t addr) {
+     if (g_gamecube) return gc_command_list(addr);
 diff --git a/runtime/boot.cpp b/runtime/boot.cpp
 index 3941f3b..4301c35 100644
 --- a/runtime/boot.cpp
@@ -232,6 +249,22 @@ index f3b4379..5a56904 100644
             (unsigned long long)st.readbacks);
  }
 +void gx_set_fifo_overflow(bool on) { g_fifo_overflow = on; }
+diff --git a/runtime/hw.cpp b/runtime/hw.cpp
+index fbd8e9f..715adec 100644
+--- a/runtime/hw.cpp
++++ b/runtime/hw.cpp
+@@ -1029,3 +1029,11 @@ void hw_init() {
+     if (g_gamecube) aram.assign(0x01000000, 0);
+     vi_frame_tb = os_tb_now();
+ }
++
++// A port that mixes the AX command list itself (no DSP task): each frame it
++// mixed counts as the DSP's, so the AI still waits for a frame per block.
++void hw_ax_frame_mixed() {
++    std::lock_guard<std::recursive_mutex> lk(g_hw);
++    dsp_ucode = Ucode::AX;
++    ++dsp_frames;
++}
 diff --git a/runtime/ios.cpp b/runtime/ios.cpp
 index d01a105..00f8539 100644
 --- a/runtime/ios.cpp
@@ -304,7 +337,7 @@ index c544428..e2e8d05 100644
  // Returns the entry point, or 0 on failure.
  uint32_t mem_load_dol(const char* path);
 diff --git a/runtime/rt.h b/runtime/rt.h
-index daf73d5..1ed1437 100644
+index daf73d5..bfe4591 100644
 --- a/runtime/rt.h
 +++ b/runtime/rt.h
 @@ -26,6 +26,17 @@ void rt_backtrace(const PPCContext& c, FILE* out, int max = 24);
@@ -337,11 +370,51 @@ index daf73d5..1ed1437 100644
  void wpad_install();                               // WPAD/KPAD hooks
  // KPADStatus's size in the game's SDK (KPADRead fills whole samples): 0xF0
  // by default; the SDKs of 2006-07 have 0x84. The fields up to 0x5F agree.
+@@ -109,6 +125,8 @@ void wpad_filter_classic(int chan, ClassicState& s);  // the port's filter, if i
+ void ax_command_list(uint32_t addr);               // the AX micro-code: mix one frame
+ uint8_t aram_read(uint32_t addr);                  // the GameCube's ARAM (hw.cpp), where its AX reads samples
+ bool ax_load_coefs(const char* dir);               // dsp_coef.bin: the polyphase resampler's table
++void ax_set_coefs(const int16_t* coefs);           // or a port's own table: 0x800 Q15 values
++void hw_ax_frame_mixed();                          // a port mixed a frame without the DSP (hw.cpp's AI waits for one a block)
+ void audio_init(bool enabled);                     // the host's audio device (SDL3); false: none
+ // A block the AI DMA starts playing: frames of big-endian 16-bit stereo,
+ // right then left, as the Wii's AI reads them.
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..0dba51b 100644
+index 8fa3ddb..cadabd0 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
-@@ -1680,9 +1680,31 @@ void video_take_mouse_motion(float& dx, float& dy) {
+@@ -1046,6 +1046,8 @@ struct Binding { SDL_Scancode key; uint32_t mouse; uint32_t bits; bool shake; bo
+ // not Remote buttons: the Remote raised, pointing up (PadState::tilt)
+ constexpr uint32_t kRaisePlus = 1u << 24, kRaiseMinus = 1u << 25;
+ constexpr uint32_t kWalk = 1u << 26;                // the Nunchuk's stick at half its travel
++constexpr uint32_t kTwistL = 1u << 27, kTwistR = 1u << 28;   // PadState::roll
++constexpr uint32_t kAction = 1u << 20;              // Action 1..4: kAction << 0..3 (PadState::actions)
+ // the Classic's buttons (KPAD_CL_*), and its sticks pushed to the full by a key
+ enum : uint32_t { CL_UP = 0x0001, CL_LEFT = 0x0002, CL_ZR = 0x0004, CL_X = 0x0008, CL_A = 0x0010,
+                   CL_Y = 0x0020, CL_B = 0x0040, CL_ZL = 0x0080, CL_R = 0x0200, CL_PLUS = 0x0400,
+@@ -1127,7 +1129,9 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+                                   {"Raise", kRaisePlus}, {"Raise Alt", kRaiseMinus},
+                                   {"C", 0x4000}, {"Z", 0x2000},                  // the Nunchuk's
+                                   {"Stick Up", kStick << 0}, {"Stick Down", kStick << 1},
+-                                  {"Stick Left", kStick << 2}, {"Stick Right", kStick << 3}, {"Walk", kWalk}};
++                                  {"Stick Left", kStick << 2}, {"Stick Right", kStick << 3}, {"Walk", kWalk},
++                                  {"Twist Left", kTwistL}, {"Twist Right", kTwistR}, {"Action 1", kAction << 0},
++                                  {"Action 2", kAction << 1}, {"Action 3", kAction << 2}, {"Action 4", kAction << 3}};
+     static const Btn cl_buttons[] = {{"A", CL_A}, {"B", CL_B}, {"X", CL_X}, {"Y", CL_Y}, {"L", CL_L}, {"R", CL_R},
+                                      {"ZL", CL_ZL}, {"ZR", CL_ZR}, {"Plus", CL_PLUS}, {"Minus", CL_MINUS},
+                                      {"Home", CL_HOME}, {"Up", CL_UP}, {"Down", CL_DOWN}, {"Left", CL_LEFT},
+@@ -1395,7 +1399,9 @@ void update_pad() {
+         if (p.sx && p.sy) { p.sx *= 0.7071f; p.sy *= 0.7071f; }
+         if (p.buttons & kWalk) { p.sx *= 0.5f; p.sy *= 0.5f; }
+     }
+-    p.buttons &= ~(kRaisePlus | kRaiseMinus | kWalk | (kStick * 0xF));
++    p.roll = (p.buttons & kTwistR ? 1.0f : 0.0f) - (p.buttons & kTwistL ? 1.0f : 0.0f);
++    p.actions = (p.buttons / kAction) & 0xF;
++    p.buttons &= ~(kRaisePlus | kRaiseMinus | kWalk | kTwistL | kTwistR | (kAction * 0xF) | (kStick * 0xF));
+     int ww = 0, wh = 0;
+     SDL_GetWindowSize(win, &ww, &wh);                        // mouse coordinates are in window units
+     if (ww > 0 && wh > 0 && (SDL_GetWindowFlags(win) & SDL_WINDOW_MOUSE_FOCUS)) {
+@@ -1680,9 +1686,33 @@ void video_take_mouse_motion(float& dx, float& dy) {
      motion_x = motion_y = 0;
  }
  
@@ -357,11 +430,12 @@ index 8fa3ddb..0dba51b 100644
 +    inject_x = x;
 +    inject_y = y;
 +}
-+float inject_sx = 0, inject_sy = 0;
-+void video_inject_stick(float sx, float sy) {
++float inject_sx = 0, inject_sy = 0, inject_roll = 0;
++void video_inject_motion(float sx, float sy, float roll) {
 +    std::lock_guard<std::mutex> lk(pad_mx);
 +    inject_sx = sx;
 +    inject_sy = sy;
++    inject_roll = roll;
 +}
  PadState video_pad() {
      std::lock_guard<std::mutex> lk(pad_mx);
@@ -369,30 +443,48 @@ index 8fa3ddb..0dba51b 100644
 +    PadState s = pad;
 +    s.buttons |= inject_buttons;
 +    if (std::hypot(inject_sx, inject_sy) > std::hypot(s.sx, s.sy)) { s.sx = inject_sx; s.sy = inject_sy; }
++    if (std::fabs(inject_roll) > std::fabs(s.roll)) s.roll = inject_roll;
 +    if (inject_pointer) { s.pointer = true; s.x = inject_x; s.y = inject_y; }
 +    return s;
  }
  ClassicState video_classic(int chan) {
      std::lock_guard<std::mutex> lk(pad_mx);
 diff --git a/runtime/video.h b/runtime/video.h
-index 3853216..239f2ea 100644
+index 3853216..9484f31 100644
 --- a/runtime/video.h
 +++ b/runtime/video.h
-@@ -91,6 +91,12 @@ void video_configure(const VideoOptions& o);
+@@ -78,6 +78,9 @@ struct VideoOptions {
+     // the background as the game starts, before it first draws with them.
+     std::string shader_list;                 // the list this machine's runs add to; empty = none
+     std::vector<std::string> shader_lists;   // lists only read (--shader-list): a port's own
++    std::string renderer;                    // the backend (a port's renderer: gl, vulkan); empty = the port's default
++    int msaa = 1;                            // samples per EFB pixel
++    int aniso = 1;                           // maximum anisotropy of mip-mapped linear sampling
+     int input = -1;                          // channel 1's sources, INPUT_MODE_* (windows.h has INPUT_*); -1: the key file's
+ };
+ enum { INPUT_MODE_AUTO, INPUT_MODE_PAD, INPUT_MODE_KEYBOARD };
+@@ -89,8 +92,18 @@ void video_configure(const VideoOptions& o);
+ // sign of KPAD's acc.z then, while a game's expectation is found out)
+ // The Nunchuk (for a game that plays with one: wpad_set_nunchuk): C and Z in
  // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).
- struct PadState { uint32_t buttons = 0; float x = 0, y = 0; bool pointer = false, shake = false; int tilt = 0; float sx = 0, sy = 0; };
+-struct PadState { uint32_t buttons = 0; float x = 0, y = 0; bool pointer = false, shake = false; int tilt = 0; float sx = 0, sy = 0; };
++// roll: the Remote and the Nunchuk twisted about their length, -1..1 (a
++// quarter turn left..right; Twist Left/Right keys). actions: a port's own
++// keys (Action 1..4), for inputs that are not a Wii button.
++struct PadState { uint32_t buttons = 0; float x = 0, y = 0; bool pointer = false, shake = false; int tilt = 0; float sx = 0, sy = 0;
++                  float roll = 0; uint32_t actions = 0; };
  PadState video_pad();
 +// Scripted input over the host's: buttons OR'd in; with pointer, the pointer at
 +// x, y (PadState's units). video_inject(0, false, 0, 0) ends it.
 +void video_inject(uint32_t buttons, bool pointer, float x, float y);
-+// The Nunchuk's stick over the keys' while either is off centre (a port's pad
-+// mapping); video_inject_stick(0, 0) ends it.
-+void video_inject_stick(float sx, float sy);
++// The Nunchuk's stick and the twist (PadState's sx, sy, roll) over the keys'
++// while larger (a port's pad mapping); video_inject_motion(0, 0, 0) ends it.
++void video_inject_motion(float sx, float sy, float roll);
  // A Classic Controller on each of the four channels (for a game that plays
  // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
  // DualSense, Switch Pro...) are Classic Controllers, on channels in the
 diff --git a/runtime/wiiboot.cpp b/runtime/wiiboot.cpp
-index 245344a..efb3c82 100644
+index 245344a..97b70f0 100644
 --- a/runtime/wiiboot.cpp
 +++ b/runtime/wiiboot.cpp
 @@ -48,7 +48,7 @@ int main(int argc, char** argv) {
@@ -404,7 +496,17 @@ index 245344a..efb3c82 100644
                               "                            [--input auto|pad|keyboard]\n");
          return 2;
      }
-@@ -83,6 +83,10 @@ int main(int argc, char** argv) {
+@@ -66,6 +66,9 @@ int main(int argc, char** argv) {
+         else if (!std::strcmp(argv[i], "--no-video")) vo.enabled = false;
+         else if (!std::strcmp(argv[i], "--no-audio")) audio = false;
+         else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) vo.scale = std::atoi(argv[++i]);
++        else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) vo.renderer = argv[++i];
++        else if (!std::strcmp(argv[i], "--msaa") && i + 1 < argc) vo.msaa = std::max(1, std::atoi(argv[++i]));
++        else if (!std::strcmp(argv[i], "--aniso") && i + 1 < argc) vo.aniso = std::max(1, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--frames-ahead") && i + 1 < argc) vo.frames_ahead = std::max(1, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--dump") && i + 1 < argc) vo.dump_dir = argv[++i];
+         else if (!std::strcmp(argv[i], "--dump-every") && i + 1 < argc) vo.dump_every = std::max(1, std::atoi(argv[++i]));
+@@ -83,6 +86,10 @@ int main(int argc, char** argv) {
              ++i;
          } else if (!std::strcmp(argv[i], "--fullscreen")) vo.fullscreen = true;
          else if (!std::strcmp(argv[i], "--keys") && i + 1 < argc) vo.keys = argv[++i];
@@ -415,3 +517,52 @@ index 245344a..efb3c82 100644
          else if (!std::strcmp(argv[i], "--shader-list") && i + 1 < argc) vo.shader_lists.push_back(argv[++i]);
          else if (!std::strcmp(argv[i], "--input") && i + 1 < argc) {
              std::string m = argv[++i];
+diff --git a/runtime/wpad.cpp b/runtime/wpad.cpp
+index 7e95621..8490ae8 100644
+--- a/runtime/wpad.cpp
++++ b/runtime/wpad.cpp
+@@ -169,7 +169,9 @@ void hle_KPADRead(PPCContext& c) {
+     st32(s + 0x04, p.buttons & ~pv.hold);             // trig
+     st32(s + 0x08, pv.hold & ~p.buttons);             // release
+     pv.hold = p.buttons;
+-    float acc[3] = {0, -1, 0};                        // gravity, the Remote level
++    // gravity, the Remote level; twisted (roll) about its length, the z axis
++    const float tw = p.roll * 1.5707964f;
++    float acc[3] = {std::sin(tw), -std::cos(tw), 0};
+     if (p.tilt) { acc[1] = 0; acc[2] = (float)p.tilt; p.pointer = false; }   // raised: along its length
+     if (p.shake) acc[0] = (pv.swing = !pv.swing) ? 2.0f : -2.0f;
+     float d2 = 0, a2 = 0;
+@@ -188,7 +190,8 @@ void hle_KPADRead(PPCContext& c) {
+     stf(s + 0x2C, y - pv.y);
+     pv.x = x;
+     pv.y = y;
+-    stf(s + 0x34, 1.0f);                              // horizon: level
++    stf(s + 0x34, std::cos(tw));                      // horizon: level, or twisted
++    stf(s + 0x38, std::sin(tw));
+     stf(s + 0x48, 2.0f);                              // dist: two metres from the sensor bar
+     stf(s + 0x54, acc[0]);                            // acc_vertical
+     stf(s + 0x58, acc[1]);
+@@ -200,7 +203,8 @@ void hle_KPADRead(PPCContext& c) {
+     if (dev == WPAD_DEV_FREESTYLE) {                  // ex_status.fs: the stick, the Nunchuk held still
+         stf(s + 0x60, p.sx);
+         stf(s + 0x64, p.sy);
+-        stf(s + 0x6C, -1.0f);                         // acc: gravity along -y
++        stf(s + 0x68, std::sin(tw));                  // acc: gravity along -y, twisted with the Remote
++        stf(s + 0x6C, -std::cos(tw));
+         stf(s + 0x74, 1.0f);                          // acc_value; acc_speed 0
+     }
+     if (classic_game) {                               // ex_status.cl
+@@ -267,9 +271,10 @@ uint32_t write_status(uint32_t chan, uint32_t s) {
+     PadState p = chan == 0 && !classic_game ? video_pad() : PadState{};
+     if (chan == 0 && !classic_game) st16(s + 0x00, (uint16_t)p.buttons);
+     st8(s + 0x28, (uint8_t)dev);                      // dev, err: none
+-    if (dev == WPAD_DEV_FREESTYLE) {                  // fsAccX, Y, Z (s16), fsStickX, Y (s8): held still
+-        st16(s + 0x2A, 512);
+-        st16(s + 0x2C, (uint16_t)(512 - kFsAcc1g));
++    if (dev == WPAD_DEV_FREESTYLE) {                  // fsAccX, Y, Z (s16), fsStickX, Y (s8): held still or twisted
++        const float tw = p.roll * 1.5707964f;
++        st16(s + 0x2A, (uint16_t)(512 + (int)std::lround(kFsAcc1g * std::sin(tw))));
++        st16(s + 0x2C, (uint16_t)(512 - (int)std::lround(kFsAcc1g * std::cos(tw))));
+         st16(s + 0x2E, 512);
+         st8(s + 0x30, (uint8_t)(int8_t)std::lround(p.sx * 100.0f));
+         st8(s + 0x31, (uint8_t)(int8_t)std::lround(p.sy * 100.0f));

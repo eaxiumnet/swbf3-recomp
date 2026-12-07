@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -122,6 +123,73 @@ void script_main(std::string s) {
     }
 }
 
+// ---- motion as PC actions -----------------------------------------------------------------
+// The engine's motion detector (inputHW_UpdateMotion, 8046A8EC) runs per Remote
+// and Nunchuk; inputHW_PollControllers (80468248) turns its results into the
+// controller's digital inputs (byte 0x48 + n of its state), which
+// data/bf/templates/controls.res names (motion(...)) and the DOL's table at
+// 8069AFE8 numbers:
+//   inputHW_MotionQueryA(chan, dev, id): a gesture seen this frame.
+//     Remote id 0..3: LSLICE, RSLICE, USLICE, DSLICE (n 0x10..0x13; sword
+//     slices); Remote id 4: n 0x0E, IN_CONTROLLER_R1 = anySwipe (any swing).
+//     Nunchuk id 0, 1, 2: LEFT, RIGHT, UP (n 0x16, 0x17, 0x15: flicks; saber
+//     spins, drop item); Nunchuk id 3: THROW and DOWN (n 0x1C, 0x14).
+//   inputHW_MotionQueryB(chan, dev, v): the Nunchuk's held roll state is v:
+//     0..3 LEFT_ROLL, RIGHT_ROLL, UP_ROLL, DOWN_ROLL (n 0x18..0x1B; dodge rolls
+//     on foot, barrel rolls and U-turns in flight).
+// PC actions answer those queries instead of faked accelerations: a pulse is
+// set by an input thread and held for the next few polls (about 100 ms).
+enum { kRemote = 0, kNunchuk = 1, kNunchukRoll = 3,               // query: A Remote, A Nunchuk, B Nunchuk
+       kLeft = 0, kRight = 1, kUp = 2, kDown = 3, kAnySwing = 4 };
+std::atomic<uint32_t> g_pulse{0};        // pending: bit query * 8 + id
+uint32_t g_active = 0;                    // this poll's (game thread only)
+uint32_t g_dev = 0;                       // SWBF3_INPUTLOG: the device seen
+PPCFunc o_poll, o_query, o_queryb, o_btn;
+// a motion query (chan 0): answered from the pulses, else by the detector
+void answer(PPCContext& c, int q, PPCFunc orig) {
+    uint32_t id = c.r[5];
+    if (c.r[3] == 0 && id < 8 && (g_active >> (q * 8 + id) & 1)) {
+        if (std::getenv("SWBF3_PULSE")) rt_log("pulse: answered query %d id %u", q, id);
+        c.r[3] = 1;
+    } else
+        orig(c);
+}
+void pulse(int q, int id) { g_pulse |= 1u << (q * 8 + id); }
+int direction(float x, float y) {        // y up
+    return std::fabs(x) > std::fabs(y) ? (x < 0 ? kLeft : kRight) : (y > 0 ? kUp : kDown);
+}
+// Roll (dodge / barrel roll / U-turn) the way the stick points; forward if it is centred.
+void roll_toward(float sx, float sy) {
+    // the stick forward (up) is a forward roll: DOWN_ROLL (rollForward), back is UP_ROLL
+    int d = std::hypot(sx, sy) < 0.3f ? kDown : direction(sx, sy);
+    pulse(kNunchukRoll, d == kUp ? kDown : d == kDown ? kUp : d);
+}
+
+// Rolls (Action 1 + the stick), the throw (Action 2), sword slices (the
+// pointer swung fast with B held: the mouse with the left button, the pad's
+// right stick with RT) come from the host's PadState (config/keys.txt); the
+// twist goes to KPAD directly (wiikit's PadState::roll).
+void motion_main() {
+    PadState last{};
+    auto cool = std::chrono::steady_clock::now();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        PadState p = video_pad();
+        auto now = std::chrono::steady_clock::now();
+        if ((p.actions & 1) && !(last.actions & 1)) roll_toward(p.sx, p.sy);
+        if ((p.actions & 2) && !(last.actions & 2)) pulse(kNunchuk, kDown);   // THROW (and DOWN)
+        if (p.pointer && last.pointer && (p.buttons & 0x0400) && now > cool) {
+            float dx = p.x - last.x, dy = p.y - last.y;        // per 8 ms; 0.06 = a quarter screen in 33 ms
+            if (std::hypot(dx, dy) > 0.06f) {
+                pulse(kRemote, direction(dx, -dy));             // pointer y grows downwards
+                pulse(kRemote, kAnySwing);
+                cool = now + std::chrono::milliseconds(250);
+            }
+        }
+        last = p;
+    }
+}
+
 // A gamepad (wiikit sees one as a Classic Controller on channel 1) played as
 // the Remote + Nunchuk the game wants; docs/controls.md has the table. The
 // right stick places the pointer (centre = aim ahead, edge = turn), but only
@@ -151,16 +219,28 @@ void pad_main() {
         ClassicState c = video_classic(0);
         uint32_t b = 0;
         for (auto& m : map) if (c.buttons & m.cl) b |= m.wii;
+        // B with the left stick pushed: a roll that way (Action 1 on the keyboard)
+        static bool rolled = false;
+        bool roll = (c.buttons & CL_B) && std::hypot(c.lx, c.ly) > 0.5f;
+        if (roll) {
+            b &= ~0x0400u;
+            if (!rolled) roll_toward(c.lx, c.ly);
+        }
+        rolled = roll;
+        float twist = (c.buttons & CL_RIGHT ? 1.0f : 0.0f) - (c.buttons & CL_LEFT ? 1.0f : 0.0f);
         bool active = c.connected && (b || std::hypot(c.lx, c.ly) > 0 || std::hypot(c.rx, c.ry) > 0);
         auto now = std::chrono::steady_clock::now();
         if (active) last_input = now;
         bool use = c.connected && now - last_input < std::chrono::seconds(3);
         if (use) {
             video_inject(b, true, c.rx * 0.98f, -c.ry * 0.98f);   // pointer y grows downwards
-            video_inject_stick(c.lx, c.ly);
+            // W9: a pad's square gate reaches past 1 at the diagonals; keys are
+            // normalised by wiikit (0.7071 each)
+            float len = std::hypot(c.lx, c.ly), k = len > 1 ? 1 / len : 1;
+            video_inject_motion(c.lx * k, c.ly * k, twist);
         } else if (was) {
             video_inject(0, false, 0, 0);
-            video_inject_stick(0, 0);
+            video_inject_motion(0, 0, 0);
         }
         was = use;
     }
@@ -176,6 +256,77 @@ void install() {
         std::thread([d = std::atof(s)] { std::this_thread::sleep_for(std::chrono::duration<double>(d)); __gcov_dump(); rt_log("pgo: profile written"); }).detach();
 #endif
     if (std::getenv("SWBF3_STATS")) { std::setvbuf(stdout, nullptr, _IONBF, 0); std::thread(stats_main).detach(); }
+    o_poll = rt_override(0x80468248, "inputHW_PollControllers (+ PC motion pulses)", [](PPCContext& c) {
+        // a pulse holds for kHold polls: about 100 ms, as long as a real flick reads
+        static uint32_t age[32];
+        uint32_t fresh = g_pulse.exchange(0);
+        g_active = 0;
+        for (int i = 0; i < 32; ++i) {
+            static const uint32_t hold = std::getenv("SWBF3_PULSE_HOLD") ? std::atoi(std::getenv("SWBF3_PULSE_HOLD")) : 6;
+            if (fresh >> i & 1) age[i] = hold;
+            if (age[i]) { g_active |= 1u << i; --age[i]; }
+        }
+        o_poll(c);
+        static int n = 0;
+        if (g_dev && std::getenv("SWBF3_INPUTLOG") && ++n % 30 == 0) {
+            auto f = [](uint32_t k) { uint32_t u = ld32(ld32(g_dev + 0x10) + k * 0x14 + 4); float v; std::memcpy(&v, &u, 4); return (double)v; };
+            rt_log("input: tilt x %.2f y %.2f z %.2f g %.2f; nunchuk x %.2f y %.2f z %.2f", f(102), f(103), f(104), f(108), f(105), f(106), f(107));
+        }
+        if (g_dev && g_active && std::getenv("SWBF3_INPUTLOG"))
+            for (uint32_t k = 89; k <= 101; ++k) {
+                uint32_t e = ld32(g_dev + 0x10) + k * 0x14;
+                if (ld32(e + 4) || (ld32(e + 0xC) >> 30)) rt_log("input: after poll slot %u value %08X flags %08X", k, ld32(e + 4), ld32(e + 0xC));
+            }
+    });
+    o_query = rt_override(0x8046AEE4, "inputHW_MotionQueryA (gestures from PC actions)", [](PPCContext& c) {
+        answer(c, c.r[4] ? kNunchuk : kRemote, o_query);
+    });
+    o_queryb = rt_override(0x8046AF8C, "inputHW_MotionQueryB (Nunchuk rolls from PC actions)", [](PPCContext& c) {
+        answer(c, c.r[4] ? kNunchukRoll : 2, o_queryb);
+    });
+    std::thread(motion_main).detach();
+    // SWBF3_INPUTLOG=1: each device input the mapper asks for, once: its slot,
+    // descriptor type and byte (what controls.res bound to it)
+    if (std::getenv("SWBF3_INPUTLOG"))
+        o_btn = rt_override(0x803AAE2C, "inputButtonPressed (log)", [](PPCContext& c) {
+            uint32_t dev = c.r[4], n = c.r[5];
+            o_btn(c);
+            static bool once = false;
+            g_dev = dev;
+            if (dev && !once) {                 // the table of names: 8070EBB0
+                once = true;
+                for (uint32_t k = 0; k < ld32(dev + 0xC) && k < 128; ++k) {
+                    uint32_t e = ld32(dev + 0x10) + k * 0x14, d = ld32(e + 0x10);
+                    if (d) rt_log("input: slot %u (%s) type %u index %X value %f", k, guest_str(ld32(0x8070EBB0 + 4 * k)).c_str(),
+                                  ld32(d), ld32(d + 0x40), (double)[&] { uint32_t u = ld32(e + 4); float f; std::memcpy(&f, &u, 4); return f; }());
+                }
+            }
+            (void)n;
+        });
+    // SWBF3_PULSE="T:Q:ID;...": at T seconds, answer query Q (0 Remote gesture,
+    // 1 Nunchuk gesture, 3 Nunchuk roll) ID, as an action would (tests)
+    if (const char* e = std::getenv("SWBF3_PULSE"))
+        std::thread([](std::string s) {
+            auto t0 = std::chrono::steady_clock::now();
+            for (size_t pos = 0; pos < s.size();) {
+                size_t end = s.find(';', pos);
+                double at = 0; int dev = 0, id = 0;
+                if (std::sscanf(s.c_str() + pos, "%lf:%d:%d", &at, &dev, &id) == 3) {
+                    std::this_thread::sleep_until(t0 + std::chrono::duration<double>(at));
+                    rt_log("pulse: %.1f s: query %d id %d", at, dev, id);
+                    if (dev == 8) {                 // twisted 1.5 s (id 0 left, 1 right)
+                        video_inject_motion(0, 0, id ? 1.0f : -1.0f);
+                        std::thread([] { std::this_thread::sleep_for(std::chrono::milliseconds(1500)); video_inject_motion(0, 0, 0); }).detach();
+                    } else if (dev == 9) {                 // the stick held 1.5 s that way (id: left right up down)
+                        static const float sx[4] = {-1, 1, 0, 0}, sy[4] = {0, 0, 1, -1};
+                        video_inject_motion(sx[id & 3], sy[id & 3], 0);
+                        std::thread([] { std::this_thread::sleep_for(std::chrono::milliseconds(1500)); video_inject_motion(0, 0, 0); }).detach();
+                    } else
+                        pulse(dev, id);
+                }
+                pos = end == std::string::npos ? s.size() : end + 1;
+            }
+        }, std::string(e)).detach();
     if (const char* s = std::getenv("SWBF3_SCRIPT")) std::thread(script_main, std::string(s)).detach();
     else if (!std::getenv("SWBF3_NO_PAD")) std::thread(pad_main).detach();
     if (std::getenv("SWBF3_GPWATCH")) {

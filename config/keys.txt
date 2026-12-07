@@ -6,12 +6,12 @@ A     = Space, Left Shift, Return, Keypad Enter
 B     = Mouse Left, Backspace
 C     = Mouse Right
 Z     = Left Ctrl, Mouse Middle
-Minus = X, C
-Plus  = P, Tab
+Minus = X
+Plus  = P
 1     = Q
-2     = M
+2     = Tab, M
 Up    = F, Up
-Down  = E, R, Down
+Down  = E, Down
 Left  = 2, Left
 Right = 1, Right
 Shake = V, Mouse X1
@@ -20,6 +20,12 @@ Stick Down  = S
 Stick Left  = A
 Stick Right = D
 Walk        = Left Alt
+# PC actions for the game's motion inputs (src/swbf3_layer.cpp, docs/controls.md):
+# twist the Remote + Nunchuk (flight banking, zoom level), roll (Action 1 + WASD), throw (Action 2)
+Twist Left  = Z
+Twist Right = C
+Action 1    = R
+Action 2    = G
 
 [Classic Controller]
 # No keys here: a gamepad (seen as a Classic Controller) is played as the
