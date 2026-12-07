@@ -21,3 +21,4 @@ mods/*/work/
 mods/local.ini
 *.exe
 mods/*/convert.log
+mods/*/edits.tsv

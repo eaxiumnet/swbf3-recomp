@@ -104,8 +104,10 @@ engineered BF2 rifle (80 damage, 0.2 s, 50 rounds, 160 m/s for 0.8 s).
 | `bulletSpeed`, `bulletExpireTime` | ordnance `Velocity` (m/s), `LifeSpan` (s) |
 | `inaccuracyMax`, `inaccuracyIncreasePerBullet`, `inaccuracyDecreaseRate` | tan of `SpreadLimit`, `SpreadPerShot`, `SpreadRecoverRate` (opt-in; the two spread models differ) |
 
-`scripts/res_edit.py` writes such edits into a decompiled manager `.res` (instance block
-`<kind> <gun>`, sub-block `fireInfo`; a missing field is added and overrides the template's).
+Its rows (gun, block, field, value, source) prefixed with the `.war` path are the rows of a
+mod's `edits.tsv`; `tools/setup_run.py` applies all enabled mods' rows to one decompiled copy and
+compiles once (`tools/res_edits.py`, `docs/MODDING.md` "Composable `.res` edits"), so
+`71-bf2-rifles` stacks with `60-bolt-range`.
 
 ## The mods built with these tools
 

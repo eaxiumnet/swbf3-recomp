@@ -166,8 +166,8 @@ aliases it from `gendata/`), so the mod's `disc/` has it there.
 and infantry turrets, Hoth laser turret, ...) shoot bolts that expire after 56 to 300 m
 and vanish mid-air. The mod raises `bulletExpireTime` (never the speed) so that
 speed x lifetime is 400 m, in `guninfomgr.war`; inherited values come from
-`templates.war`. A gameplay change, so it is off by default. `--range` of
-`build.py` changes the 400 (run it by hand: `FRD_RESCOMP=... python -I mods/60-bolt-range/build.py --data ... --out ... --range 300`).
+`templates.war`. A gameplay change, so it is off by default. `build.py` writes the 12 changes as
+`edits.tsv` rows (composable edits, below). `--range` changes the 400 (run it by hand: `FRD_RESCOMP=... python -I mods/60-bolt-range/build.py --data ... --out ... --range 300`).
 
 ### 90-example-string
 
@@ -184,9 +184,10 @@ loop flag and padding. 71 maps BF2's rifleman rifles (damage, ShotDelay, RoundsP
 bolt Velocity and LifeSpan; damage scaled from BF2's 400-health trooper to SWBF3's
 `soldier_healthcomponent` fullhealth) onto `bfdc15BR`, `bfE5Blaster`, `bfE11BR`, `bfa280BR`
 in `guninfomgr.war` (`mapping.json`); the `_up` upgrades keep SWBF3's values. BF2's damage
-falloff over the bolt's flight (80 to 50 for the rifle) is not mapped. **71 and `60-bolt-range`
-both replace the whole `guninfomgr.war`**: with both on, the later folder (71) wins and the
-bolt-range edits are lost; they cannot be combined yet.
+falloff over the bolt's flight (80 to 50 for the rifle) is not mapped. 71 and `60-bolt-range`
+both edit `guninfomgr.war` and **stack** (composable edits, below): 60 changes 12 vehicle and
+turret guns' `bulletExpireTime`, 71 four infantry rifles; with both on, the run gets one file with
+all 36 edits.
 
 ## Writing a mod
 
@@ -199,10 +200,39 @@ bolt-range edits are lost; they cannot be combined yet.
    then run wiiboot (`tools/play.sh`) with `WIIKIT_DISCLOG=1` and look for
    `disc: extract/overlay/files/<your path>`.
 
-For `.res`-based mods (managers, templates), copy `60-bolt-range/build.py`:
+### Composable `.res` edits (`edits.tsv`)
+
+Mods that change a manager or template `.res` should not ship the whole compiled file: two such
+mods would replace each other's file. Instead `build.py` writes `mods/NN-name/edits.tsv`
+(git-ignored, made from your data), one field edit per row, tab-separated:
+
+```
+war	instance	block	field	value	note
+data/bf/mgrsetup/guninfomgr.war	bfdc15BR	fireInfo	bulletDamage	0.32f	BF2 rifle
+data/bf/mgrsetup/guninfomgr.war	bfAATBlaster	fireInfo	bulletExpireTime	1.6f	bolt range 400 m
+```
+
+* `war`: the file's path under `assets/bf/embed_wi_v4`.
+* `instance`: the name in the block header `<kind> <instance>` (`default_blaster bfdc15BR`).
+* `block`: the sub-block (`fireInfo`, `fireInfoSecondary`), or `.` for the instance block itself.
+* `field`, `value`: the line `field = value`. An existing line of that field at that level is
+  replaced; otherwise the line is added and overrides the value inherited from the template.
+  A missing sub-block is created.
+
+`tools/setup_run.py` (after the `disc/` overlays) collects the rows of every enabled mod in
+folder order, decompiles each file once, applies the rows (on the same field a later folder
+wins, and the log says so), compiles once into the overlay, then decompiles that result again
+and **stops** if any line other than an edited field changed. So `setup_run.py` needs
+`FRD_RESCOMP` whenever an enabled mod has an `edits.tsv`. The code is `tools/res_edits.py`
+(`python tools/res_edits.py` runs its self-test). Examples: `60-bolt-range/build.py` (computes
+values from the decompiled text and diffs them into rows), `71-bf2-rifles/build.py` (rows from
+`odf map`).
+
+If you must ship a whole `.res` file instead (a structural change rows cannot express):
 `Rescomp.decompile(war)` gives the text, you edit it, `Rescomp.compile(war, res, out)`
-writes the `.war`. Keep the edit small and check it by decompiling the result
-and diffing: only the lines you meant should differ.
+writes the `.war` into `disc/`. Keep the edit small and check it by decompiling the result
+and diffing. Such a mod does not stack: edits of other mods to the same file are applied on
+top of the shipped one, and setup_run prints a warning.
 
 ## Results on our build
 
@@ -219,6 +249,7 @@ Tested with wiiboot (a copy of the 2026-12-06 build), scripted input like the re
 | `30-fog-distance`, `40-tree-lod`, `60-bolt-range` | built; decompile-diff shows only the intended lines; served; Kashyyyk match loads and runs with all three. **No visual or in-play A/B was captured**: the scripted spawn looks at a hangar ceiling, so fog, tree LOD (Endor) and bolt range (needs a vehicle) are unverified |
 | `70-bf2-menu-sound` | (wiiboot of 2026-12-07, master with local changes) built from the BF2 PS2 disc; served; **plays**: an `WIIKIT_AXTRACE` run of the menu walk shows AX voice output equal, 4 samples at a time, to the new file's own decode at every menu A press (540 voice frames, `tools/convert/scripts/ax_match.py`), and the original sound nowhere |
 | `71-bf2-rifles` | (same build) built from the BF2 PS2 disc; decompile-diff shows only the 24 mapped lines; served; Instant Action match loads and plays with 70 and 71 on, no fatal log lines. Damage/rate in combat not measured |
+| `60-bolt-range` + `71-bf2-rifles` (composable edits) | setup_run applies 36 rows (12 + 24) to one `guninfomgr.war`: 45 changed lines after the compile round trip, none outside the edited fields; served with 70 on; Mustafar Instant Action loaded and played in 1 of 2 runs, the other died loading a capital-ship prop (`CCapitalShipProp::Serialise`, a NULL read), which reads no `guninfomgr` data; not seen without the mods but not ruled out either |
 
 Known problems of the base build that you will meet while testing (not caused by mods):
 

@@ -19,6 +19,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import mods as modlib  # noqa: E402
+import res_edits  # noqa: E402
 
 
 def main():
@@ -54,6 +55,7 @@ def main():
                 print(f"mod {m.folder}: build FAILED; skipped")
                 m.on = False
     modlib.apply(mods, ext)
+    res_edits.apply_all(mods, a.data, ext)   # .res edits of all enabled mods, one compile per manager
     subprocess.check_call([sys.executable, os.path.join(HERE, "make_fst.py"), ext])
 
 
