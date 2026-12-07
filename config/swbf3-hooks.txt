@@ -32,3 +32,12 @@ MIXInit                      # A1: its table is sized for the voice count
 804B188C   # MEMAllocFromExpHeapEx: the same
 80485634   # OSSetPeriodicAlarm: SWBF3_ALARMLOG
 80463AC8   # the Remote speaker alarm handler: skipped (src/swbf3_layer.cpp)
+802E0C68   # CExplosionMgr::NewExplosion: explosion_effect_guard (an effect index with no template)
+800F66F8   # effect template slot: explosion_effect_guard (with 802E0C68)
+800F649C   # effect spawn: explosion_effect_guard (with 802E0C68)
+800F1DF4   # ticking_stone flak fuse tick: flak_bolts_hit
+80006EC0   # |a-b|^2: flak_bolts_hit (only inside 800F1DF4, at 800F1ED4/800F1EE8/800F1FD0)
+8003B854   # CBFAIPilotState::AttackTick: ai_pilot_missiles
+8001DBD8   # mathApproachf: ai_pilot_missiles (only at 8003BC3C)
+80044F18   # AI aim with lead: ai_pilot_missiles (restores before the primary path, 8003BCCC)
+80041CA8   # AI pilot fire: ai_pilot_missiles (counts secondaries fired from 8003BDE0)

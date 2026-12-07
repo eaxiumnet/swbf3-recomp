@@ -119,9 +119,66 @@ Not implemented; what was found:
     from the ship (Hoth) (`target N m from the ship (a point: kept)`).
   * off (`--override 803871C8=off`): no fix lines, the game's values stand.
   * Stability, Hoth, 480 s each: fix on 2 of 4 ran to the end, fix off 2 of 3. All three crashes (two
-    on, one off) are the same: a null effect template in `CExplosionMgr::NewExplosion` (802E0E48 ->
-    `sub_800F66F8`, an explosion whose effect index has no template), so not this override; open.
-    Tatooine once hit a guest write in `CAnimTree::Load` during a player spawn (fix on), not seen again.
+    on, one off) were the explosion crash below (now guarded), so not this override.
+
+* **explosion_effect_guard, 802E0C68** (switch `802E0C68`; helpers on 800F66F8 and 800F649C act
+  only while it runs). Crash in Hoth Conquest in 3 of 7 matches before the B13 merge: `guest read at 000000F0`,
+  lr 802E0E48 `CExplosionMgr::NewExplosion+0x1E0`, from `CreateQueuedExplosions` / `TickWorld`.
+  * What happens: the queued request's effect index (+0x48) is -1. NewExplosion loads
+    `table[-1]` from the effect manager (8076A054, table at +0x1C), which is the heap block's header
+    word 0x30, and `sub_800F66F8` reads 0x30 + 0xC0. A logged request: type 0x2B, effect -1, second
+    effect (+0x4C) -1, flags 0x40.
+  * Why the index is -1: projectile explosions are queued by `sub_800F632C`, which copies the
+    projectile's explosion info: effect from info+0x14. That word starts as -1 and is filled only by
+    `ticking_stone::sub_800F19D4`'s impact path (800F1CD8: `if (info+0x14 <= -1) info+0x14 = impact
+    effect`). The other path, `ticking_stone::sub_800F1DF4` (800F20D0), queues it as it is, so the first
+    projectile of a kind to blow up that way carries -1. Not our disc or IPC layer: the index is game
+    state, not a short read. NewExplosion already skips a -1 for its second effect (802E0E78); the first
+    has no such check. So this is a game bug, which our build hits (whether the Wii survives it depends
+    on what 0xF0 maps to there; not checked).
+  * After merging master's B13 (MEM2 64 -> 256 MiB, failed-allocation log), the crash did not
+    come back: Hoth Conquest, GL, 480 s each, `SWBF3_MEMWATCH=1`: guard on 6 runs (5 to the end, 1
+    exited at 165 s with no message), guard off 3 runs, **0 crashes and 0 guard hits**, against 3 of
+    7 crashes before the merge. So the -1 index went with the memory fix (the explosion info's effect
+    is probably resolved at load and stays -1 when that load ran out of memory); the lazy fill above
+    is the game's own fallback, not the whole story. The guard is kept as a defensive check of an
+    unchecked path; it logs if it ever fires.
+  * Also seen in 8 of 10 of those runs (not fixed, for the memory lane): MEM1's hardware heap
+    80B70300 runs dry in the match (`memwatch: ... free 452`), `MEMAllocFromExpHeapEx: 8256 bytes ...
+    failed (called from 803F0E98)` = `hwAlloc` (803F0E68), 20 lines per run.
+  * Fix: when the first effect's index has no template, `sub_800F66F8` (called from 802E0E44) and
+    `sub_800F649C` (from 802E0E70, whose handle the game discards) are skipped, as for the second
+    effect. The explosion prop, damage and sound go ahead. Logs `fix: explosion with effect index -1
+    ... skipped` (first 5).
+* **flak_bolts_hit, 800F1DF4** (switch `800F1DF4`, helper hook on `sub_80006EC0`, |a-b|^2, active
+  only inside it). A flak bolt's fuse tick (`ticking_stone::sub_800F1DF4`, state 2) bursts it when a
+  sample is within `k_bf_turret_flakDetRange` (8073F958, 12 m) of its target (800F1EEC) or of any
+  ship (`'sshp'` loop, 800F1FD4), or when it is farther from the target than last tick. A bolt that
+  is still closing on the hull bursts short of it. Now, while the bolt is inside the 12 m but still
+  closing ((T - P) . (P - prev) > 0, from its position +0x38 and last position +0x5C), the distances
+  it reads come back as exactly R^2, so it does not burst yet; it bursts on the game's own "farther
+  than last tick" test or when it leaves the sphere. This path (800F20D0) is also the one that queues
+  the -1-effect explosions above.
+  **Status: off by default.** Not exercised yet: no flak fuse tick ran in Hoth Conquest (GL, 360-480 s;
+  `fix: flak fuse ticks` never logged); needs a map with flak turrets (space/capital ships).
+* **ai_pilot_missiles, 8003B854** (switch `8003B854`; helpers on `mathApproachf` 8001DBD8 at
+  8003BC3C, `sub_80044F18` at 8003BCCC, `sub_80041CA8` at 8003BDE0). `CBFAIPilotState::AttackTick`
+  takes its secondary-fire branch (8003BDD4: `sub_80041CA8(state, ship, 2)`, missiles or bombs) only
+  if state+0x1C4 >= 5 (8003BCB4), and +0x1C4 only approaches weapon+0x164, below 5: Wii pilots never
+  fire secondaries in an attack. Now a pilot that has not fired one for 45 s (15 s after it first
+  attacks) sees +0x1C4 = 5 at that compare on one tick in 4; the game's other conditions (its random
+  roll, its own secondary interval at state+0x238) still decide. The real value is put back before
+  the primary path reads it and at the end of the tick. Behaviour change (360 parity), not a crash fix.
+  **Status: off by default.** Not exercised yet: in Hoth Conquest runs no AI attack tick reached the
+  compare (the `fix: pilot attack gates` diagnostic never logged), on or off; 0 secondaries both ways.
+* **Tatooine crash (not fixed, seen once):** `guest write at 00000410`, lr 8022C710
+  `CAnimTree::sub_8022C6EC+0x24` <- `CAnimTree::Load+0x2E4` <- `CChrAnimComponent::Serialise+0x1CC` <-
+  `npc_brain_bf::vf05+0x38C` <- `driver_brain_bf::vf05` <- `CNPCProp::Serialise` <- ... <-
+  `CGameModeComponent::SpawnCharacterFromDictionary+0x34` <- `SpawnPlayer+0x300` <- conquest
+  `vf48` <- `CPlayerPersistantDataBF::Tick` <- `TickWorld`. `CAnimTree::Load` places sub-trees with a
+  bump cursor at its buffer+0x20 (+0x70 each); the buffer base was 0, so an allocation for the tree
+  failed (likely out of memory) and the constructor wrote at the cursor. Next: log the allocation
+  that returned 0 when it happens again.
 
 * **W1 grenade glow: not reproduced on the Wii code, no override.** projectile+0x64 is not an
   effect handle: `CTickingComponent_Projectile` setup stores `sub_803D1F8C(prop model)` there, a
