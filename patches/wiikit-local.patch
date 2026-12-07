@@ -50,12 +50,42 @@ index dc97745..5b388c8 100644
  void ax_command_list(uint32_t addr) {
      if (g_gamecube) return gc_command_list(addr);
 diff --git a/runtime/boot.cpp b/runtime/boot.cpp
-index 3941f3b..4301c35 100644
+index 3941f3b..f18f782 100644
 --- a/runtime/boot.cpp
 +++ b/runtime/boot.cpp
-@@ -92,20 +92,20 @@ uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
+@@ -46,9 +46,15 @@ uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
+     std::vector<uint8_t> bi2 = slurp(root + "/sys/bi2.bin"), tmd = slurp(root + "/tmd.bin");
+     const std::vector<uint8_t>& fst = disc_fst();
+ 
+-    // BI2 and the FST at the top of MEM1; the arena ends below them
++    // BI2 and the FST at the top of MEM1; the arena ends below them. A Wii
++    // FST bigger than a disc's (a host tree of loose files: MBs) goes to the
++    // top of the MEM2 arena instead, so MEM1 keeps a console's arena
+     const uint32_t bi2_addr = 0x817FE000;
+-    const uint32_t fst_addr = (bi2_addr - (uint32_t)fst.size()) & ~0x1Fu;
++    const bool fst_in_mem2 = !g_gamecube && fst.size() > 0x40000;
++    const uint32_t mem2_arena_end = fst_in_mem2 ? (WIIKIT_MEM2_END - 0xA20000u - (uint32_t)fst.size()) & ~0x1Fu
++                                                : WIIKIT_MEM2_END - 0xA20000u;
++    const uint32_t fst_addr = fst_in_mem2 ? mem2_arena_end : (bi2_addr - (uint32_t)fst.size()) & ~0x1Fu;
++    const uint32_t mem1_arena_end = fst_in_mem2 ? bi2_addr : fst_addr;
+     mem_write(bi2_addr, bi2.data(), std::min<size_t>(bi2.size(), 0x2000));
+     mem_write(fst_addr, fst.data(), fst.size());
+ 
+@@ -58,7 +64,7 @@ uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
+     st32(0x80000028, 0x01800000);                  // MEM1 size
+     st32(0x8000002C, g_gamecube ? 0x00000003 : 0x00000023);   // board: retail GameCube (HW2), retail Wii
+     st32(0x80000030, 0);                           // arena low: the linker's
+-    st32(0x80000034, fst_addr);                    // arena high
++    st32(0x80000034, mem1_arena_end);              // arena high
+     st32(0x80000038, fst_addr);                    // FST
+     st32(0x8000003C, be32(&boot[0x42C]) << shift); // FST maximum size
+     // video: the disc's region, as Dolphin boots it. A PAL game asks VI for
+@@ -90,22 +96,22 @@ uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
+     st32(0x80003104, 0x01800000);                  // MEM1 simulated size
+     st32(0x80003108, 0x81800000);                  // MEM1 end
      st32(0x8000310C, 0);                           // MEM1 arena begin
-     st32(0x80003110, fst_addr);                    // MEM1 arena end
+-    st32(0x80003110, fst_addr);                    // MEM1 arena end
++    st32(0x80003110, mem1_arena_end);              // MEM1 arena end
      st32(0x80003114, 0xDEADBEEF);
 -    st32(0x80003118, 0x04000000);                  // MEM2 physical size
 -    st32(0x8000311C, 0x04000000);                  // MEM2 simulated size
@@ -65,7 +95,7 @@ index 3941f3b..4301c35 100644
 +    st32(0x80003120, WIIKIT_MEM2_END - 0xA00000u);                  // MEM2 end
      st32(0x80003124, 0x90000800);                  // MEM2 arena begin
 -    st32(0x80003128, 0x935E0000);                  // MEM2 arena end
-+    st32(0x80003128, WIIKIT_MEM2_END - 0xA20000u);                  // MEM2 arena end
++    st32(0x80003128, mem2_arena_end);                  // MEM2 arena end
      st32(0x8000312C, 0xDEADBEEF);
 -    st32(0x80003130, 0x935E0000);                  // IPC buffer
 -    st32(0x80003134, 0x93600000);
