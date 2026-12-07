@@ -26,9 +26,63 @@
 #include <vector>
 #include <algorithm>
 
+#include <set>
+#include <cstdio>
+
 namespace {
-PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_alloc, o_expalloc, o_periodic, o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read;
+PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
+    o_alloc, o_expalloc, o_periodic, o_explosion, o_effect_slot, o_effect_spawn, o_flak_tick, o_dist2, o_attack, o_approach, o_lead, o_fire,
+    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read;
+uint32_t g_missile_st = 0; bool g_missile_set = false; float g_missile_val = 0;   // ai_pilot_missiles
+std::map<uint32_t, double> g_missile_last;   // pilot state -> time of its last secondary
+double now_s() { static auto t0 = std::chrono::steady_clock::now(); return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+bool g_flak = false, g_flak_hold = false;   // flak_bolts_hit: inside a flak bolt's state-2 tick
+bool g_skip_effect = false;   // explosion_effect_guard: NewExplosion's first effect has no template
+float ldf32(uint32_t a) { uint32_t u = ld32(a); float f; std::memcpy(&f, &u, 4); return f; }
+void stf32(uint32_t a, float f) { uint32_t u; std::memcpy(&u, &f, 4); st32(a, u); }
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
+
+
+// ---- bot probe (docs/fixes.md #5) ------------------------------------------------------------
+// SWBF3_AIREC=FILE writes one "S" row per bot per second in the old ai_record.csv layout
+// (S,t,p,side,class,human,x,y,z,hp,vt,label,tgt,dist,seen,veh,fire,...; unknown columns -1).
+// Found by dumping live memory (see docs/fixes.md): the object that sets a label is an AI
+// state; state+0xB4 is its soldier's state stack C, C+4 the soldier's transform T, and T+0xF0
+// its world position (3 floats). Moving/firing are computed by the reader from x,y,z and label.
+struct Bot { uint32_t state; double seen; };
+std::map<uint32_t, Bot> g_bots;   // by state stack C
+double g_rec_last = -10, g_rec_t0 = -1;
+void botprobe_label(uint32_t state) {
+    static const char* path = std::getenv("SWBF3_AIREC");
+    if (!path || !state) return;
+    static auto t0 = std::chrono::steady_clock::now();
+    double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    uint32_t c = ld32(state + 0xB4);
+    if (c) g_bots[c] = {state, t};
+    if (t - g_rec_last < 1.0) return;
+    if (g_rec_t0 < 0 && g_bots.size() < 10) return;   // record from the match start: the first 10 bots with labels
+    g_rec_last = t;
+    static FILE* f = std::fopen(path, "w");
+    if (!f) return;
+    static bool head = (std::fputs("#ai_record,5,swbf3-recomp bot probe (src/swbf3_layer.cpp)\n#S,t,p,side,class,human,x,y,z,hp,vt,label,tgt,dist,seen,veh,fire\n", f), true);
+    (void)head;
+    if (g_rec_t0 < 0) g_rec_t0 = t;
+    for (auto it = g_bots.begin(); it != g_bots.end();) {
+        if (t - it->second.seen > 3.0) { it = g_bots.erase(it); continue; }
+        uint32_t tr = ld32(it->first + 4);
+        if (tr >= 0x80000000u && tr < 0x94000000u) {
+            float p[3];
+            for (int i = 0; i < 3; ++i) { uint32_t w = ld32(tr + 0xF0 + 4 * i); std::memcpy(&p[i], &w, 4); }
+            std::string label = guest_str(it->second.state + 0x74);
+            for (char& ch : label) if (ch == ',' || ch < 32 || ch > 126) ch = ';';   // keep the CSV one row per line
+            int fire = label.find("Fire") != std::string::npos || label.find("Shoot") != std::string::npos;
+            std::fprintf(f, "S,%.1f,%u,-1,-1,0,%.1f,%.1f,%.1f,-1,%u,%s,-1,-1,-1,0,%d\n", t - g_rec_t0, it->first, p[0], p[1], p[2],
+                         ld32(it->second.state), label.c_str(), fire);
+        }
+        ++it;
+    }
+    std::fflush(f);
+}
 
 // SWBF3_GPWATCH=1: every 5 s, the engine's GP-position bookkeeping (803F1C74,
 // 803F1D20, 803F222C) and the CP's FIFO pointers: why a frame-end wait spins.
@@ -636,6 +690,204 @@ void install() {
     rt_override(0x804C5184, "WPADControlLed", [](PPCContext& c) { c.r[3] = 0; });   // WPAD_ERR_NONE
     rt_override(0x804C3854, "WPADSetClearDeviceCallback", [](PPCContext& c) { c.r[3] = 0; });   // no previous callback
     rt_override(0x804CF6A8, "KPADSetSensorHeight", [](PPCContext&) {});
+
+    // docs/fixes.md #1. AIGroupBF::sub_8005942C (guest 8005942C) copies a route's
+    // node chain (head at obj+8, next at node+8, ends at a null node or one whose
+    // +4 is 0) into a new AI order. Its loop has no bound: a chain that loops back on
+    // itself never ends (Polis Massa hang). Only the first count+1 <= 0x7D nodes are
+    // stored, so a chain still running after 0x400 nodes is cut there; a sound chain
+    // is never touched. r3 this, r4 &handle; the handle table is this+0x40.
+    o_route_copy = rt_override(0x8005942C, "AIGroupBF::sub_8005942C", [](PPCContext& c) {
+        uint32_t tab = c.r[3] + 0x40, h = c.r[4] ? ld32(c.r[4]) : 0;
+        uint32_t idx = h >> 22, ent = h && idx < ld32(tab + 8) ? ld32(ld32(tab + 0xC) + idx * 4) : 0;
+        uint32_t obj = ent && ld32(ent) == h ? ld32(ent + 4) : 0, n = obj ? ld32(obj + 8) : 0;
+        for (uint32_t i = 0; n && ld32(n + 4); n = ld32(n + 8), ++i)
+            if (i == 0x400) {
+                st32(n + 8, 0);
+                rt_log("fix: route chain at %08X still running after 0x400 nodes: cut (8005942C)", obj);
+                break;
+            }
+        o_route_copy(c);
+    });
+    // docs/fixes.md #3 probe: SWBF3_FIXLOG=1 logs each scoreboard menu creation.
+    o_scoreboard = rt_override(0x8018BB54, "create_GUI_Menu_Scoreboard_BF", [](PPCContext& c) {
+        if (std::getenv("SWBF3_FIXLOG")) rt_log("fix: GUI_Menu_Scoreboard_BF created");
+        o_scoreboard(c);
+    });
+
+    // docs/fixes.md #5 bot probe (SWBF3_BOTDUMP=1: hex dumps of the first brains).
+    // CBFAIPilotState::NeedsToLand (8000772C) is really the AI brain's SetLabel(fmt, ...): the
+    // debug text lands at brain+0x74. Every brain that sets a label is tracked.
+    o_setlabel = rt_override(0x8000772C, "CBFAIPilotState::NeedsToLand (AI SetLabel)", [](PPCContext& c) {
+        botprobe_label(c.r[3]);
+        o_setlabel(c);
+    });
+
+    // docs/fixes.md W15 gc_one_move_each. 800889BC is the Galactic Conquest battle-result handler
+    // (the symbol table calls it soundReallyStopAll). r3 = the GC manager, r4 = the winning team.
+    // It ends by storing the next turn's player at this+0x17C: the winner, so a winner moves again.
+    // Battlefront II alternated turns: the next player is the side that did not just move.
+    o_gc_result = rt_override(0x800889BC, "GC battle-result handler", [](PPCContext& c) {
+        uint32_t mgr = c.r[3], moved = ld32(mgr + 0x17C);
+        o_gc_result(c);
+        if (moved < 2) st32(mgr + 0x17C, 1 - moved);
+    });
+
+    // SWBF3_FXLOG=1: effects spawned by name (sub_800DEC24: r3 manager, r4 name; returns the handle),
+    // each name's first spawn with its caller, then the totals every 2000 spawns.
+    if (std::getenv("SWBF3_FXLOG"))
+        o_fx_spawn = rt_override(0x800DEC24, "effect spawn by name (log)", [](PPCContext& c) {
+            static std::map<std::string, int> n;
+            static int total = 0;
+            std::string name = c.r[4] ? guest_str(c.r[4]) : "?";
+            uint32_t lr = c.lr;
+            o_fx_spawn(c);
+            if (n[name]++ == 0) rt_log("fx: first %s from %08X -> %08X", name.c_str(), lr - 4, c.r[3]);
+            if (++total % 2000 == 0) {
+                std::string s;
+                for (auto& [k, v] : n) s += " " + k + "=" + std::to_string(v);
+                rt_log("fx: %d spawns:%s", total, s.c_str());
+            }
+        });
+
+    // docs/fixes.md explosion_effect_guard (switch 802E0C68). A projectile's explosion info keeps its
+    // effect index at +0x14 = -1 until ticking_stone::sub_800F19D4's impact path fills it (800F1CD8);
+    // a projectile that blows up by the other path first (sub_800F1DF4, 800F20D0) queues an explosion
+    // with effect -1. CExplosionMgr::NewExplosion then indexes the effect table with -1 (802E0E3C) and
+    // sub_800F66F8 reads through the heap header word: a crash. The game skips a -1 for the second
+    // effect (802E0E78); the first one now gets the same skip: no smoke/flash, the explosion itself
+    // (damage, sound) is unchanged.
+    o_explosion = rt_override(0x802E0C68, "CExplosionMgr::NewExplosion (explosion_effect_guard)", [](PPCContext& c) {
+        uint32_t req = c.r[4], mgr = ld32(0x8076A054);
+        int32_t idx = (int32_t)ld32(req + 0x48);
+        uint32_t ent = mgr && idx >= 0 ? ld32(ld32(mgr + 0x1C) + idx * 4) : 0;
+        g_skip_effect = ent < 0x80000000u || ent >= 0x94000000u;
+        static int n = 0;
+        if (g_skip_effect && n++ < 5)
+            rt_log("fix: explosion with effect index %d (type %d): its effect skipped (802E0C68)", idx, (int)ld32(req + 0x44));
+        o_explosion(c);
+        g_skip_effect = false;
+    });
+    o_effect_slot = rt_override(0x800F66F8, "effect template slot (explosion_effect_guard)", [](PPCContext& c) {
+        if (g_skip_effect && c.lr == 0x802E0E48) { c.r[3] = 0; return; }
+        o_effect_slot(c);
+    });
+    o_effect_spawn = rt_override(0x800F649C, "effect spawn (explosion_effect_guard)", [](PPCContext& c) {
+        if (g_skip_effect && c.lr == 0x802E0E74) { c.r[3] = 0; return; }   // the handle is discarded there
+        o_effect_spawn(c);
+    });
+
+    // docs/fixes.md flak_bolts_hit (switch 800F1DF4). A flak bolt's fuse (ticking_stone::sub_800F1DF4,
+    // state 2) bursts it as soon as a sample puts it within k_bf_turret_flakDetRange (8073F958, 12 m) of
+    // its target (800F1EEC) or of any ship (800F1FD4), or once it is farther than last tick. A bolt
+    // still closing on the hull bursts short of it. While it is inside but closing, the distances it
+    // reads (sub_80006EC0, |a-b|^2) come back as exactly R^2: no burst; it bursts once it moves away
+    // (the game's own "farther than last tick" test) or leaves. Closing = (T - P) . (P - prev) > 0.
+    o_flak_tick = rt_override(0x800F1DF4, "ticking_stone flak fuse (flak_bolts_hit)", [](PPCContext& c) {
+        static unsigned ticks = 0;
+        if (c.r[4] == 2 && std::getenv("SWBF3_FIXLOG") && ticks++ % 5000 == 0) rt_log("fix: flak fuse ticks %u", ticks);
+        g_flak = c.r[4] == 2;
+        g_flak_hold = false;
+        o_flak_tick(c);
+        g_flak = false;
+    });
+    o_dist2 = rt_override(0x80006EC0, "|a-b|^2 (flak_bolts_hit, only inside 800F1DF4)", [](PPCContext& c) {
+        uint32_t a = c.r[3], b = c.r[4], lr = c.lr;
+        o_dist2(c);
+        if (!g_flak) return;
+        float r = ldf32(0x8073F958), r2 = r * r;
+        auto closing = [](uint32_t bolt, uint32_t t) {   // bolt: its +0x38 position; t: a point
+            float d = 0;
+            for (int i = 0; i < 3; ++i) {
+                float p = ldf32(bolt + 0x38 + 4 * i);
+                d += (ldf32(t + 4 * i) - p) * (p - ldf32(bolt + 0x5C + 4 * i));
+            }
+            return d > 0;
+        };
+        static unsigned holds = 0;
+        if (lr == 0x800F1ED8) {                  // d = |T - P|^2 (r3 T, r4 P = bolt+0x38)
+            g_flak_hold = c.f[1] < r2 && closing(b - 0x38, a);
+            if (g_flak_hold) c.f[1] = r2;
+        } else if (lr == 0x800F1EEC) {           // |T - prev|^2: the "farther than last tick" test
+            if (g_flak_hold) c.f[1] = r2;
+        } else if (lr == 0x800F1FD4) {           // a ship S: |P - S|^2 (r3 P, r4 S)
+            if (c.f[1] < r2 && closing(a - 0x38, b)) { c.f[1] = r2; g_flak_hold = true; }
+        } else
+            return;
+        if (g_flak_hold && std::getenv("SWBF3_FIXLOG") && holds++ % 500 == 0) rt_log("fix: flak bolt held inside its fuse while closing (%u)", holds);
+    });
+
+    // docs/fixes.md ai_pilot_missiles (switch 8003B854). CBFAIPilotState::AttackTick takes the
+    // secondary-fire branch (8003BDD4: sub_80041CA8(state, ship, 2), missiles or bombs) only when
+    // state+0x1C4 >= 5 (8003BCB4), but +0x1C4 only approaches weapon+0x164 (8003BC3C), which stays
+    // below 5, so Wii pilots never fire secondaries in an attack. Now, when a pilot has not fired one
+    // for 45 s, one attack tick in 4 sees +0x1C4 = 5 at that compare; the game's other conditions
+    // (random roll, its own secondary interval) still apply. The value is put back before the primary
+    // path reads it (8003BCCC) and after the tick.
+    o_attack = rt_override(0x8003B854, "CBFAIPilotState::AttackTick (ai_pilot_missiles)", [](PPCContext& c) {
+        double now = now_s();
+        uint32_t st = c.r[3];
+        auto it = g_missile_last.find(st);
+        if (it == g_missile_last.end()) it = g_missile_last.emplace(st, now - 30).first;   // a new pilot waits 15 s
+        g_missile_st = now - it->second >= 45 && std::rand() % 4 == 0 ? st : 0;
+        o_attack(c);
+        if (g_missile_set) { stf32(st + 0x1C4, g_missile_val); g_missile_set = false; }
+        g_missile_st = 0;
+    });
+    o_approach = rt_override(0x8001DBD8, "mathApproachf (ai_pilot_missiles at 8003BC3C)", [](PPCContext& c) {
+        uint32_t p = c.r[3], lr = c.lr;
+        o_approach(c);
+        if (lr == 0x8003BC40 && std::getenv("SWBF3_FIXLOG")) {   // the secondary branch's gates, a few times
+            static int k = 0;
+            uint32_t st = p - 0x1C4;
+            if (k++ % 2000 == 0)
+                rt_log("fix: pilot attack gates: +0x1C4 %.2f, firePrimary%% %.2f, secondary interval %.1f, last %.1f, now %.1f, armed %d", ldf32(p),
+                       ldf32(0x8073EEAC), ldf32(0x8073EEB0), [&] { uint64_t u = ld64(st + 0x238); double d; std::memcpy(&d, &u, 8); return d; }(),
+                       [&] { uint64_t u = ld64(0x807F1950); double d; std::memcpy(&d, &u, 8); return d; }(), g_missile_st == st);
+        }
+        if (lr == 0x8003BC40 && g_missile_st && p == g_missile_st + 0x1C4) {
+            g_missile_val = ldf32(p);
+            g_missile_set = true;
+            stf32(p, 5.0f);
+        }
+    });
+    o_lead = rt_override(0x80044F18, "AI aim with lead (ai_pilot_missiles: primary path)", [](PPCContext& c) {
+        if (g_missile_set && c.lr == 0x8003BCD0) { stf32(g_missile_st + 0x1C4, g_missile_val); g_missile_set = false; }
+        o_lead(c);
+    });
+    o_fire = rt_override(0x80041CA8, "AI pilot fire (ai_pilot_missiles: secondary fired)", [](PPCContext& c) {
+        if (c.lr == 0x8003BDE4 && c.r[5] == 2) {   // any attack-tick secondary (with the fix off too: the A/B count)
+            g_missile_last[c.r[3]] = now_s();
+            static unsigned n = 0;
+            if (std::getenv("SWBF3_FIXLOG") && n++ % 20 == 0) rt_log("fix: AI pilot %08X fires a secondary (%u)", c.r[3], n);
+        }
+        o_fire(c);
+    });
+
+    // docs/fixes.md W2 ai_flying_sidestep. flying_vehicle_avoidance_mgr::vf11 (8004A2B4) turns a
+    // pilot's retry side-step way into world space with 803871C8, a 4x4 point transform (out = M x
+    // (v, 1): it adds the ship's position, M+0x30). At 8004A470 and 8004A544 the result is used as
+    // a direction (ship pos + 50 x it), so the dodge aims at about 50 x the ship's position. Those
+    // two calls get the rotation only. The third call (8004A60C) wants a point and is left alone.
+    o_point_xform = rt_override(0x803871C8, "4x4 point transform (ai_flying_sidestep at 8004A470/8004A544)", [](PPCContext& c) {
+        uint32_t out = c.r[3], m = c.r[4], lr = c.lr;
+        o_point_xform(c);
+        if (lr == 0x8004A610 && std::getenv("SWBF3_FIXLOG")) {   // the first dodge (a point; left as it is)
+            static int k = 0;
+            float d = std::hypot(ldf32(out) - ldf32(m + 0x30), ldf32(out + 4) - ldf32(m + 0x34), ldf32(out + 8) - ldf32(m + 0x38));
+            if (k++ % 200 == 0) rt_log("fix: sidestep first dodge #%d, target %.0f m from the ship (a point: kept)", k, d);
+        }
+        if (lr != 0x8004A474 && lr != 0x8004A548) return;
+        if (std::getenv("SWBF3_FIXLOG")) {
+            static int k = 0;
+            if (k++ < 20) rt_log("fix: sidestep retry at %08X: the game's way %.0f %.0f %.0f", lr - 4, ldf32(out), ldf32(out + 4), ldf32(out + 8));
+        }
+        for (int i = 0; i < 3; ++i) stf32(out + 4 * i, ldf32(out + 4 * i) - ldf32(m + 0x30 + 4 * i));
+        static int n = 0;
+        if (std::getenv("SWBF3_FIXLOG") && n++ < 20)
+            rt_log("fix: sidestep way at %08X: ship at %.0f %.0f %.0f, way %.2f %.2f %.2f", lr - 4, ldf32(m + 0x30), ldf32(m + 0x34),
+                   ldf32(m + 0x38), ldf32(out), ldf32(out + 4), ldf32(out + 8));
+    });
 }
 RtGameLayer layer("swbf3", install);
 }  // namespace
