@@ -61,12 +61,13 @@ def discover(mods_dir=DEFAULT_DIR, enable=(), disable=()):
     return mods
 
 
-def build(mod, data):
+def build(mod, data, prev=()):
     """Run the mod's build.py: it writes mod/disc from DATA (the game's read-only folder)."""
     if not os.path.isfile(mod.build_py):
         return True
     shutil.rmtree(mod.disc, ignore_errors=True)
-    r = subprocess.run([sys.executable, "-I", mod.build_py, "--data", data, "--out", mod.disc])
+    env = dict(os.environ, MODS_PREV_DISC=os.pathsep.join(prev))   # earlier enabled mods (tools/frdres.py merges onto them)
+    r = subprocess.run([sys.executable, "-I", mod.build_py, "--data", data, "--out", mod.disc], env=env)
     return r.returncode == 0
 
 
