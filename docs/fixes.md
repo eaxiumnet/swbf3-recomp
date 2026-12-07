@@ -202,6 +202,33 @@ Not implemented; what was found:
   checked only by the byte diff (12 bytes in 9 words), not in game (the mission is not scripted).
 * Choke, jump-stab, pull-up, hero limit, other story fixes, flame, sprint, AI set: not done (below).
 
+## Converted-map crashes (`mods/15-xbenjames-maps`)
+
+Test: each map swapped into the Hoth slot (`XB_SWAP=hoth=<map>`, `build.py --levelselect-only`), Instant
+Action, scripted 330 s match, GL, clean NAND, minimised. Two game bugs that stock data never reaches:
+
+* **space_spawn_guard, 8009B850** (switch `8009B850`, helper on 801E028C). bf1_rhn2, bf1_kam1, bf2_pol1,
+  bf2_dag1 and bf1_end1 all crashed with `guest read at 00000000`, lr 8009BBE4
+  `CInSpaceSpawnMgr::CreateVehicleInSpace+0x394`, from `CBFGameModeComponent` (8008F094) when the player
+  spawned (the script's first spawn press, ~100 s). The command post has its vehicle-spawn flag
+  (+0x1F0) set, so the game mode asks `CreateVehicleInSpace` for a vehicle; its template lookup
+  (801E028C) finds none in these levels and returns NULL, and 8009BBE0 calls through it. The guard
+  abandons the call at that NULL (nothing is created before it) with the game's own "no vehicle" result
+  0 (as 8009BAD8 does for a class of -1); the player keeps the normal spawn. The C++ unwind restores
+  the context saved at entry.
+* **team_query_guard, 80046B0C** (switch `80046B0C`). bf1_tat1 crashed right after the match started
+  (`guest read at 0000019A`, lr 80212618, `npc_gun_handling_component::sub_802125B4` from `CNPCMgr`).
+  `sub_80046B0C(mgr, team, sphere)` returns NULL for a team above 1; the converted maps have a local
+  team (logged: team 2). Eight of its ten callers test for NULL; `npc_gun_handling_component`
+  (8021260C) and `CAIGrenadeReactState` (8001A198) do not. For those two the guard returns the game's
+  static iterator (80754CA4) set up empty (its constructor's fields, count 0): no hits.
+* bf2_fel1 did not hang here: 330 s, 10,393 frames, bots fighting (tickets falling).
+
+| map | guards off | guards on |
+|---|---|---|
+| bf1_tat1 | crash at match start (0x19A) | 330 s, no crash, team-2 query guarded |
+RESULTS_PENDING
+
 ## Bot-probe follow-ups
 
 * The recorder now starts when 10 bots have labels (the match populating), not at boot.

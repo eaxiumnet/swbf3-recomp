@@ -32,7 +32,7 @@
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
     o_alloc, o_expalloc, o_periodic, o_explosion, o_effect_slot, o_effect_spawn, o_flak_tick, o_dist2, o_attack, o_approach, o_lead, o_fire,
-    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read;
+    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read, o_team_query, o_space_spawn, o_vehicle_tpl;
 uint32_t g_missile_st = 0; bool g_missile_set = false; float g_missile_val = 0;   // ai_pilot_missiles
 std::map<uint32_t, double> g_missile_last;   // pilot state -> time of its last secondary
 double now_s() { static auto t0 = std::chrono::steady_clock::now(); return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
@@ -697,14 +697,26 @@ void install() {
     o_route_copy = rt_override(0x8005942C, "AIGroupBF::sub_8005942C", [](PPCContext& c) {
         uint32_t tab = c.r[3] + 0x40, h = c.r[4] ? ld32(c.r[4]) : 0;
         uint32_t idx = h >> 22, ent = h && idx < ld32(tab + 8) ? ld32(ld32(tab + 0xC) + idx * 4) : 0;
-        uint32_t obj = ent && ld32(ent) == h ? ld32(ent + 4) : 0, n = obj ? ld32(obj + 8) : 0;
-        for (uint32_t i = 0; n && ld32(n + 4); n = ld32(n + 8), ++i)
-            if (i == 0x400) {
+        uint32_t obj = ent && ld32(ent) == h ? ld32(ent + 4) : 0, head = obj ? ld32(obj + 8) : 0, n = head, k = 0;
+        for (; n && ld32(n + 4); n = ld32(n + 8), ++k)
+            if (k == 0x400) {
                 st32(n + 8, 0);
                 rt_log("fix: route chain at %08X still running after 0x400 nodes: cut (8005942C)", obj);
                 break;
             }
+        // The copy stores node i at slot count-i (count = head+0x2E) into a pool block it never clears,
+        // and the order's consumer (802BCCCC) reads slots 1..count-1. A chain of fewer than count nodes
+        // (stock routes have exactly count) leaves low slots as old data that it dereferences. If any
+        // route is short, the count is made to fit the chain for the copy.
+        uint16_t count = head ? ld16(head + 0x2E) : 0;
+        bool fit = head && k < count;
+        if (fit) {
+            static int nf = 0;
+            if (nf++ < 5) rt_log("fix: route at %08X lists %u nodes, chain has %u: count fitted (8005942C)", obj, count, k);
+            st16(head + 0x2E, k);
+        }
         o_route_copy(c);
+        if (fit) st16(head + 0x2E, count);
     });
     // docs/fixes.md #3 probe: SWBF3_FIXLOG=1 logs each scoreboard menu creation.
     o_scoreboard = rt_override(0x8018BB54, "create_GUI_Menu_Scoreboard_BF", [](PPCContext& c) {
@@ -764,6 +776,45 @@ void install() {
             rt_log("fix: explosion with effect index %d (type %d): its effect skipped (802E0C68)", idx, (int)ld32(req + 0x44));
         o_explosion(c);
         g_skip_effect = false;
+    });
+    // docs/fixes.md team_query_guard (switch 80046B0C). sub_80046B0C(mgr, team, sphere) fills the static
+    // entity iterator 80754CA4 from mgr+0x74[team] and returns it, or NULL for a team above 1. Stock maps
+    // have teams 0/1 only; the converted SWBF1/2 maps have locals (team 2+). Most callers test for NULL;
+    // npc_gun_handling_component (8021260C) and CAIGrenadeReactState (8001A198) do not and crash reading
+    // +0x19A. For those two an empty iterator is returned (the ctor's fields, count 0): no hits.
+    o_team_query = rt_override(0x80046B0C, "team entity query (team_query_guard)", [](PPCContext& c) {
+        if (c.r[4] <= 1 || (c.lr != 0x80212610 && c.lr != 0x8001A19C)) { o_team_query(c); return; }
+        static int n = 0;
+        if (n++ < 5) rt_log("fix: team %u entity query from %08X: empty iterator (80046B0C)", c.r[4], c.lr - 4);
+        const uint32_t it = 0x80754CA4;
+        st32(0x80754C94, ld32(0x80754C94) + 1);   // as the game's path does
+        st32(it, 0x806A6B50); st32(it + 4, 0xFFFFFFFEu); st16(it + 0x198, 0xFFFE); st16(it + 0x19A, 0);
+        c.r[3] = it;
+    });
+    // docs/fixes.md space_spawn_guard (switch 8009B850). When a player spawns at a command post flagged
+    // for a vehicle (+0x1F0), the game mode calls CInSpaceSpawnMgr::CreateVehicleInSpace (8008F094). It
+    // picks a vehicle class and looks its template up (801E028C, at 8009BAE8); the converted SWBF1/2
+    // maps have no such template, the lookup returns NULL and the next call reads through it (8009BBE0).
+    // Nothing has been created at that point, so the call is abandoned there with the game's own
+    // "no vehicle" result (0, as at 8009BAD8): the player keeps the normal spawn.
+    struct SpaceAbort {};
+    static bool in_space = false;
+    o_space_spawn = rt_override(0x8009B850, "CInSpaceSpawnMgr::CreateVehicleInSpace (space_spawn_guard)", [](PPCContext& c) {
+        static PPCContext saved;
+        saved = c;
+        in_space = true;
+        try { o_space_spawn(c); }
+        catch (SpaceAbort&) {
+            c = saved; c.r[3] = 0;
+            static int n = 0;
+            if (n++ < 5) rt_log("fix: space spawn vehicle has no template: no vehicle (8009B850)");
+        }
+        in_space = false;
+    });
+    o_vehicle_tpl = rt_override(0x801E028C, "vehicle template lookup (space_spawn_guard)", [](PPCContext& c) {
+        uint32_t lr = c.lr;
+        o_vehicle_tpl(c);
+        if (in_space && lr == 0x8009BAEC && c.r[3] == 0) throw SpaceAbort{};
     });
     o_effect_slot = rt_override(0x800F66F8, "effect template slot (explosion_effect_guard)", [](PPCContext& c) {
         if (g_skip_effect && c.lr == 0x802E0E48) { c.r[3] = 0; return; }

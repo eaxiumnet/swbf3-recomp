@@ -45,3 +45,6 @@ MIXInit                      # A1: its table is sized for the voice count
 8001DBD8   # mathApproachf: ai_pilot_missiles (only at 8003BC3C)
 80044F18   # AI aim with lead: ai_pilot_missiles (restores before the primary path, 8003BCCC)
 80041CA8   # AI pilot fire: ai_pilot_missiles (counts secondaries fired from 8003BDE0)
+80046B0C   # team entity query: team_query_guard (empty iterator for team > 1 at 8021260C / 8001A198)
+8009B850   # CInSpaceSpawnMgr::CreateVehicleInSpace: space_spawn_guard
+801E028C   # vehicle template lookup: space_spawn_guard (only at 8009BAE8, inside 8009B850)
