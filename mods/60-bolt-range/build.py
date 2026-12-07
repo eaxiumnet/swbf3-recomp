@@ -24,7 +24,7 @@ a = ap.parse_args()
 
 rc = Rescomp(a.data, os.path.join(HERE, "work"))
 tpl = rc.decompile("data/bf/templates.war")
-res = rc.decompile(WAR)
+res = rc.decompile(WAR, stack=True)
 r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "patch_res.py"), tpl, res, res + ".new", a.range])
 if r.returncode:
     sys.exit(r.returncode)

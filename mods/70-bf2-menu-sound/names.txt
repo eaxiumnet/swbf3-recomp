@@ -1,0 +1,2 @@
+# sound property names this mod looks for (names only; the audio comes from your own copy)
+shell_menu_accept
