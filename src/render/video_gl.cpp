@@ -573,8 +573,14 @@ void bind_textures() {
     }
 }
 
-// A VC_DRAW's pieces (each n, then n vertices), drawn with one call.
-void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces) {
+// Meshes the record keeps (VC_MESHUP, P5: gx_mesh.inc): their vertices and triangles, by id.
+struct Mesh { GLuint vbo = 0, ibo = 0; };
+std::unordered_map<uint32_t, Mesh> meshes;
+
+// A VC_DRAW's pieces (each n, then n vertices), drawn with one call; or a kept mesh's
+// triangles first..first + count (pieces null)
+void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces, const Mesh* mesh = nullptr,
+          uint32_t first = 0, uint32_t count = 0) {
     uint32_t n = 0;
     const uint8_t* vtx = pieces + 4;                           // the first vertex
     for (uint32_t i = 0, k; i < npieces; ++i) {
@@ -650,6 +656,14 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
     set_ps_uniforms();
     bind_textures();
 
+    if (mesh) {                                                // a kept mesh: its own buffers on the VAO
+        glVertexArrayVertexBuffer(vao, 0, mesh->vbo, 0, sizeof(GVtx));
+        glVertexArrayElementBuffer(vao, mesh->ibo);
+        glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)count, GL_UNSIGNED_INT, (const void*)((size_t)first * 4), 0);
+        glVertexArrayVertexBuffer(vao, 0, vbo, 0, sizeof(GVtx));
+        glVertexArrayElementBuffer(vao, quad_ibo);
+        return;
+    }
     if (efb_dumping() && std::getenv("WIIKIT_DRAWLOG")) {         // debugging: where each draw lands
         static FILE* lf = std::fopen("drawlog.txt", "w");
         const GVtx& v0 = *reinterpret_cast<const GVtx*>(vtx);
@@ -807,6 +821,31 @@ void exec(const std::vector<uint8_t>& data) {
         }
         case VC_TEXBIND: { uint8_t m = rd<uint8_t>(p); map_src[m] = rd<uint32_t>(p); break; }
         case VC_TEXEFB: { uint8_t m = rd<uint8_t>(p); map_src[m] = 1ull << 32 | rd<uint32_t>(p); break; }
+        case VC_MESHUP: {
+            uint32_t id = rd<uint32_t>(p), nv = rd<uint32_t>(p), ni = rd<uint32_t>(p);
+            Mesh& m = meshes[id];
+            glCreateBuffers(1, &m.vbo);
+            glNamedBufferStorage(m.vbo, (GLsizeiptr)nv * sizeof(GVtx), p, 0);
+            p += (size_t)nv * sizeof(GVtx);
+            glCreateBuffers(1, &m.ibo);
+            glNamedBufferStorage(m.ibo, (GLsizeiptr)ni * 4, p, 0);
+            p += (size_t)ni * 4;
+            break;
+        }
+        case VC_MESH: {
+            uint32_t id = rd<uint32_t>(p);
+            uint8_t fl = rd<uint8_t>(p);
+            uint32_t first = rd<uint32_t>(p), count = rd<uint32_t>(p);
+            auto it = meshes.find(id);
+            if (it != meshes.end()) draw(0x90, fl, nullptr, 0, &it->second, first, count);
+            break;
+        }
+        case VC_MESHFREE: {
+            auto it = meshes.find(rd<uint32_t>(p));
+            static auto del = (PFNGLDELETEBUFFERSPROC)SDL_GL_GetProcAddress("glDeleteBuffers");   // not in wiikit's gl.h
+            if (it != meshes.end()) { del(1, &it->second.vbo); del(1, &it->second.ibo); meshes.erase(it); }
+            break;
+        }
         case VC_FRAME: break;
         case VC_DRAWDONE: gx_draw_done_reached(); break;
         default: rt_die("video: bad record byte %02X", p[-1]);

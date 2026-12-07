@@ -252,7 +252,7 @@ index 356b1e4..c3d7245 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..2a311f3 100644
+index f3b4379..ed6bee8 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
 @@ -21,6 +21,7 @@
@@ -454,7 +454,29 @@ index f3b4379..2a311f3 100644
  }
  
  // ---- BP ----------------------------------------------------------------------------------------
-@@ -556,8 +642,8 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+@@ -517,6 +603,9 @@ void call_dl(uint32_t addr, uint32_t size) {
+     }
+ }
+ 
++// a port's: the game's draw-list display lists as meshes the renderer keeps (opcode 0x41)
++#include "gx_mesh.inc"
++
+ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+     uint8_t op = p[0];
+     ++st.cmds;
+@@ -548,6 +637,11 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+         if (in_dl) rt_log("gx: display list calls a display list");
+         else call_dl(be32(p + 1), be32(p + 5));
+         return 9;
++    case 0x41:                                          // a port's display-list call: kept as a mesh (gx_mesh.inc)
++        if (n < 9) return 0;
++        if (in_dl) rt_log("gx: display list calls a display list");
++        else mesh_call(be32(p + 1), be32(p + 5));
++        return 9;
+     case 0x61:
+         if (n < 5) return 0;
+         bp_write(be32(p + 1));
+@@ -556,8 +650,8 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
      if (op >= 0x80 && op < 0xC0) {
          if (n < 3) return 0;
          uint32_t count = (uint32_t)p[1] << 8 | p[2];
@@ -465,7 +487,7 @@ index f3b4379..2a311f3 100644
          if (n < len) return 0;
          ++st.draws;
          st.verts += count;
-@@ -586,10 +672,10 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+@@ -586,10 +680,10 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
              uint8_t fl;
              if (g_vperf_on) {
                  auto t0 = std::chrono::steady_clock::now();
@@ -478,7 +500,7 @@ index f3b4379..2a311f3 100644
              }
              if (extend && rec[draw_hdr + 2] != fl) {      // other attributes: a draw of its own
                  const uint8_t hdr[7] = {VC_DRAW, (uint8_t)(op & 0xF8), 0, 0, 0, 0, 0};
-@@ -794,7 +880,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+@@ -794,7 +888,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
      held.push_back(h);
      if (cp_overflow()) {
          static bool told = false;
@@ -487,11 +509,13 @@ index f3b4379..2a311f3 100644
      }
      if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
  }
-@@ -874,3 +960,4 @@ void gx_report() {
+@@ -874,3 +968,6 @@ void gx_report() {
             (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
             (unsigned long long)st.readbacks);
  }
 +void gx_set_fifo_overflow(bool on) { g_fifo_overflow = on; }
++void gx_mesh_stats(uint64_t* out) { std::memcpy(out, &mst, sizeof mst); out[9] = meshes.size(); out[10] = mesh_bytes; }
++void gx_fifo_draw_stats(uint64_t* out) { out[0] = st.draws; out[1] = st.verts; }
 diff --git a/runtime/hw.cpp b/runtime/hw.cpp
 index fbd8e9f..715adec 100644
 --- a/runtime/hw.cpp
@@ -702,10 +726,34 @@ index 8fa3ddb..b9711a7 100644
      if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
      SDL_GLContext ctx = SDL_GL_CreateContext(win);
 diff --git a/runtime/video.h b/runtime/video.h
-index 3853216..9484f31 100644
+index 3853216..a35e6a5 100644
 --- a/runtime/video.h
 +++ b/runtime/video.h
-@@ -78,6 +78,9 @@ struct VideoOptions {
+@@ -19,6 +19,11 @@
+ //   FRAME   (an XFB copy was recorded: one frame)
+ //   DRAWDONE (the game asked to know when the GP has drawn everything so
+ //            far: the renderer, reaching it, raises PE's finish interrupt)
++//   MESHUP  u32 id, u32 nv, u32 ni, nv x GVtx, ni x u32: a mesh the renderer keeps (a port's
++//           display lists, gx_mesh.inc), its primitives as one triangle list
++//   MESH    u32 id, u8 flags (VTX_*), u32 first, u32 count: triangles of a kept mesh, drawn
++//           with the state so far as a DRAW would be
++//   MESHFREE u32 id: the mesh is not drawn again
+ #pragma once
+ #include <atomic>
+ #include <cstdint>
+@@ -35,6 +40,11 @@ struct GVtx {
+ static_assert(sizeof(GVtx) == 132, "GVtx layout");
+ 
+ enum : uint8_t { VC_BP = 1, VC_XF, VC_DRAW, VC_TEXUP, VC_TEXBIND, VC_TEXEFB, VC_FRAME, VC_DRAWDONE };
++enum : uint8_t { VC_MESHUP = 0x20, VC_MESH, VC_MESHFREE };
++// gx_mesh.inc's counts since the start: calls, hits, builds, called as before, changed, vertices,
++// primitives and draws from kept meshes, verify mismatches; then entries now and their bytes (11 values)
++void gx_mesh_stats(uint64_t* out);
++void gx_fifo_draw_stats(uint64_t* out);              // primitives and vertices decoded from the FIFO
+ enum : uint8_t { VTX_COL0 = 1, VTX_COL1 = 2, VTX_NRM = 4, VTX_NBT = 8 };
+ 
+ // gxshader.cpp: a register that shapes a program's code, masked to the bits
+@@ -78,6 +88,9 @@ struct VideoOptions {
      // the background as the game starts, before it first draws with them.
      std::string shader_list;                 // the list this machine's runs add to; empty = none
      std::vector<std::string> shader_lists;   // lists only read (--shader-list): a port's own
@@ -715,7 +763,7 @@ index 3853216..9484f31 100644
      int input = -1;                          // channel 1's sources, INPUT_MODE_* (windows.h has INPUT_*); -1: the key file's
  };
  enum { INPUT_MODE_AUTO, INPUT_MODE_PAD, INPUT_MODE_KEYBOARD };
-@@ -89,8 +92,18 @@ void video_configure(const VideoOptions& o);
+@@ -89,8 +102,18 @@ void video_configure(const VideoOptions& o);
  // sign of KPAD's acc.z then, while a game's expectation is found out)
  // The Nunchuk (for a game that plays with one: wpad_set_nunchuk): C and Z in
  // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).

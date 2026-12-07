@@ -27,3 +27,5 @@
 802E0C68=on   # explosion_effect_guard: skip NewExplosion's first effect when its index is -1 (defensive; see docs/fixes.md)
 800F1DF4=off  # flak_bolts_hit: a flak bolt closing on a ship does not burst inside its 12 m fuse (with 80006EC0)
 8003B854=off  # ai_pilot_missiles: AI pilots fire secondaries in attacks, at most every 45 s each (with 8001DBD8, 80044F18, 80041CA8)
+# Renderer (docs/p5_native.md)
+803E41DC=on   # P5: the draw list's display lists kept as meshes on the GPU (off: decoded from the FIFO at every call)

@@ -646,7 +646,13 @@ nvrhi::GraphicsPipelineHandle draw_pipe(Prog* p, uint8_t prim, bool tri, uint32_
     return pp;
 }
 
-void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces) {
+// Meshes the record keeps (VC_MESHUP, P5: gx_mesh.inc): their vertices and triangles, by id.
+struct Mesh { nvrhi::BufferHandle vb, ib; };
+std::unordered_map<uint32_t, Mesh> meshes;
+
+// A VC_DRAW's pieces, or (pieces null) a kept mesh's triangles first..first + count
+void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces, const Mesh* mesh = nullptr,
+          uint32_t first = 0, uint32_t count = 0) {
     uint32_t n = 0;
     for (uint32_t i = 0, k; i < npieces; ++i) {
         std::memcpy(&k, pieces + (size_t)n * sizeof(GVtx) + 4 * i, 4);
@@ -687,7 +693,7 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
         ps_last = u;
         ps_valid = true;
     }
-    size_t voff = ring_alloc(bytes, sizeof(GVtx));
+    size_t voff = mesh ? 0 : ring_alloc(bytes, sizeof(GVtx));
     uint32_t base = (uint32_t)(voff / sizeof(GVtx));
     uint32_t at = 0;
     static std::vector<uint32_t> counts;
@@ -705,9 +711,10 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
     st.setPipeline(draw_pipe(p, prim, tri, cull)).setFramebuffer(efb_fb).addBindingSet(set);
     st.viewport.addViewport(nvrhi::Viewport(vx, vx + 2 * wd * (float)S, vy + 2 * ht * (float)S, vy, 0.0f, 1.0f));
     st.viewport.addScissorRect(nvrhi::Rect(sx0 * S, sx1 * S, sy0 * S, sy1 * S));
-    st.addVertexBuffer(nvrhi::VertexBufferBinding().setBuffer(ring).setSlot(0));
+    st.addVertexBuffer(nvrhi::VertexBufferBinding().setBuffer(mesh ? mesh->vb.Get() : ring.Get()).setSlot(0));
     bool quads = prim == 0x80 || prim == 0x88;
     if (quads) st.setIndexBuffer(nvrhi::IndexBufferBinding().setBuffer(quad_ibo).setFormat(nvrhi::Format::R32_UINT));
+    if (mesh) st.setIndexBuffer(nvrhi::IndexBufferBinding().setBuffer(mesh->ib).setFormat(nvrhi::Format::R32_UINT));
     bool same = set == last_draw_set, after_draw = last_draw_set != nullptr;
     if (same) cl->setEnableAutomaticBarriers(false);
     cl->setGraphicsState(st);
@@ -721,6 +728,10 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
         uint32_t pc[2] = {xf_base, ps_index};
         cl->setPushConstants(pc, sizeof pc);
         last_pc = pcv;
+    }
+    if (mesh) {
+        cl->drawIndexed(nvrhi::DrawArguments().setVertexCount(count).setStartIndexLocation(first));
+        return;
     }
     at = base;
     for (uint32_t k : counts) {
@@ -772,6 +783,35 @@ void exec(const std::vector<uint8_t>& data) {
         }
         case VC_TEXBIND: { uint8_t m = rd<uint8_t>(p); map_src[m] = rd<uint32_t>(p); set_dirty = true; break; }
         case VC_TEXEFB: { uint8_t m = rd<uint8_t>(p); map_src[m] = 1ull << 32 | rd<uint32_t>(p); set_dirty = true; break; }
+        case VC_MESHUP: {
+            uint32_t id = rd<uint32_t>(p), nv = rd<uint32_t>(p), ni = rd<uint32_t>(p);
+            Mesh& m = meshes[id];
+            nvrhi::BufferDesc d;
+            d.setByteSize((uint64_t)nv * sizeof(GVtx)).setIsVertexBuffer(true).setDebugName("mesh")
+                .setInitialState(nvrhi::ResourceStates::VertexBuffer).setKeepInitialState(true);
+            m.vb = dev->createBuffer(d);
+            cl->writeBuffer(m.vb, p, (size_t)nv * sizeof(GVtx));
+            p += (size_t)nv * sizeof(GVtx);
+            d.setByteSize((uint64_t)ni * 4).setIsVertexBuffer(false).setIsIndexBuffer(true)
+                .setInitialState(nvrhi::ResourceStates::IndexBuffer);
+            m.ib = dev->createBuffer(d);
+            cl->writeBuffer(m.ib, p, (size_t)ni * 4);
+            p += (size_t)ni * 4;
+            // back to drawing now: a later draw with the same binding set sets no barriers
+            cl->setBufferState(m.vb, nvrhi::ResourceStates::VertexBuffer);
+            cl->setBufferState(m.ib, nvrhi::ResourceStates::IndexBuffer);
+            cl->commitBarriers();
+            break;
+        }
+        case VC_MESH: {
+            uint32_t id = rd<uint32_t>(p);
+            uint8_t fl = rd<uint8_t>(p);
+            uint32_t first = rd<uint32_t>(p), count = rd<uint32_t>(p);
+            auto it = meshes.find(id);
+            if (it != meshes.end()) draw(0x90, fl, nullptr, 0, &it->second, first, count);
+            break;
+        }
+        case VC_MESHFREE: meshes.erase(rd<uint32_t>(p)); break;   // NVRHI keeps it while a frame in flight uses it
         case VC_FRAME: break;
         case VC_DRAWDONE: gx_draw_done_reached(); break;
         default: rt_die("vulkan: bad record byte %02X", p[-1]);
