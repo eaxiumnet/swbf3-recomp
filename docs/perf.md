@@ -171,3 +171,28 @@ hardware lock, and the guest cannot go on until it is done.
    few times faster; rehash only the textures whose registers changed; `decode_vertices` per-attribute branches can be
    specialised per vertex format once per draw.
 3. Split the parse: decode on a worker pool per draw (arrays snapshot) so the GP thread itself is not the limit.
+
+### Update (debugging the watchdog, master c9777cc, WIIKIT_NOFOCUS=1 on every run)
+* `hwWaitGpuPosition` (803F2110) is not a position wait for a breakpoint: it snapshots the write position
+  (`803F1D20`), then loops (`803F1CA8` reads the CP read pointer and counts wraps) until the GP's (wraps, address)
+  equals it, i.e. until the GP has **drained everything written so far**, and gives up after 0.5 s with "GP is in
+  unknown state / Recovering from a GPU crash" (then clears its callbacks, hence the null write in
+  `GXTokenInterruptHandler` when a late token arrives). The old model never spun here because the read pointer was
+  always the write pointer; every stall of the parse used to be a stall of the game's own thread, which the 0.5 s
+  clock does not see.
+* First cause found with `WIIKIT_GXDEBUG=1` (a 100 ms STALL line per blocked phase): the GP thread sat in
+  `video_submit` (the renderer compiling shaders at the title, 500+ ms) instead of parsing. Fixed: the GP thread
+  now hands over with `video_submit(..., 0)` and keeps parsing (the record grows; retried every 1 ms); only
+  past 48 MB of record does the game's thread wait in `gx_submit_pending`, outside the hardware lock, as before.
+  No more watchdog hits at the title or during the menus.
+* Remaining cause (match, about 20 s in, the heavy first frames: records of 30 to 40 MB): the GP thread's parse
+  rate collapses from about 450,000 to about 11,000 bursts/s, the backlog takes over 0.5 s to drain, and the
+  watchdog fires (status `0011000`: breakpoint reached, GP not idle). The 450k/s average was not the limit; the
+  per-draw decode of very large vertex runs is (and the record's growth: 30 MB vectors, page faults).
+* Batching: the GP thread already takes 256 bursts per hand-off and the parse is per command; parsing whole chunks
+  would not change the per-draw cost, so it was not done.
+* Conclusion: an asynchronous GP is only safe if it drains a frame well inside 0.5 s in the worst frame, so the parse
+  itself has to get faster first (vertex decode specialised per format; a pooled/reserved record buffer; skipping
+  the `GXInvalidateTexAll` rehash, already 4-lane in master's `hash_mem`), and the thread is worth adding after. In
+  this state it does not give fps: thread on, the frame rate before the watchdog hit was 33 to 40 fps in the
+  same scene where thread off gives 36 to 43 (39.5 median over 2 runs). Thread off stays the default and unchanged.

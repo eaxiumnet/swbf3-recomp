@@ -235,7 +235,7 @@ index 356b1e4..5ae4cf2 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..89956f7 100644
+index f3b4379..ecfe132 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
 @@ -21,8 +21,12 @@
@@ -352,46 +352,73 @@ index f3b4379..89956f7 100644
  void feed(const uint8_t* b, int n) {
      if (desync) return;
      stream.insert(stream.end(), b, b + n);
-@@ -626,6 +679,7 @@ void feed(const uint8_t* b, int n) {
+@@ -626,6 +679,8 @@ void feed(const uint8_t* b, int n) {
  }  // namespace
  
  static void submit_record(bool may_keep);
-+static void gp_drain();
++static std::atomic<int> g_draining{0};
++struct GpDrain { GpDrain(); ~GpDrain(); };   // the game's thread owns the parser while one lives
  
  void gx_trace_next_frame() { trace_next = true; }
  
-@@ -634,6 +688,7 @@ void gx_trace_next_frame() { trace_next = true; }
+@@ -634,6 +689,7 @@ void gx_trace_next_frame() { trace_next = true; }
  // record so far is handed over, and the renderer reads the EFB back once it
  // has drawn it; peeks read that copy until anything more is recorded.
  uint32_t gx_efb_peek(uint32_t a) {
-+    gp_drain();
++    GpDrain gd_;
      static std::mutex mx;
      static std::vector<uint32_t> argb, z;
      static uint64_t at = UINT64_MAX;
-@@ -699,6 +754,7 @@ static void encode_tex(uint32_t fmt, int w, int h, const uint8_t* rgba, uint8_t*
+@@ -699,6 +755,7 @@ static void encode_tex(uint32_t fmt, int w, int h, const uint8_t* rgba, uint8_t*
  }
  
  bool gx_copy_to_ram(uint32_t addr) {
-+    gp_drain();
++    GpDrain gd_;
      CopyRec rec_copy;
      bool known = false;
      hw_run_locked([&] {
-@@ -720,9 +776,56 @@ bool gx_copy_to_ram(uint32_t addr) {
+@@ -720,9 +777,86 @@ bool gx_copy_to_ram(uint32_t addr) {
      return true;
  }
  
++// The GP thread never waits for the renderer: the game has a 0.5 s watchdog on the GP (hwWaitGpuPosition), and a
++// renderer stall (a shader compile) used to block the game's own thread instead. A record the renderer cannot take
++// stays here and grows; past kRecLimit the game's thread waits in gx_submit_pending, outside the hardware lock, as
++// video_submit used to make it.
++static std::atomic<size_t> g_rec_bytes{0};
++constexpr size_t kRecLimit = 48u << 20;
++static void gp_submit() {
++    g_rec_bytes = rec.size();
++    if (!submit_pending || rec.empty()) { submit_pending = false; return; }
++    int frames = rec_frames;
++    if (video_submit(rec, frames, 0)) { rec_frames = 0; draw_end = SIZE_MAX; submit_pending = false; g_rec_bytes = 0; }
++}
++static std::atomic<int> gp_phase{0};
++static std::atomic<int64_t> gp_phase_t{0};
++static void gp_set(int ph) { gp_phase = ph; gp_phase_t = std::chrono::steady_clock::now().time_since_epoch().count(); }
 +static void gp_main() {
 +    std::vector<Burst> batch;
++    if (std::getenv("WIIKIT_GXDEBUG")) std::thread([] {
++        for (;;) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++            int64_t age = (std::chrono::steady_clock::now().time_since_epoch().count() - gp_phase_t.load()) / 1000000;
++            size_t qn; { std::lock_guard<std::mutex> lk(gpq.mx); qn = gpq.q.size(); }
++            if (qn && age > 150) rt_log("gp: STALL phase %d for %lld ms, queue %zu, held %zu, bp %08X en %d, wptr %08X", gp_phase.load(), (long long)age, qn, held.size(), bp_addr(), (int)bp_enabled(), pi_wptr_addr());
++        }
++    }).detach();
 +    for (;;) {
 +        {
 +            std::unique_lock<std::mutex> lk(gpq.mx);
-+            gpq.cv.wait(lk, [] { return !gpq.q.empty(); });
++            if (submit_pending) gpq.cv.wait_for(lk, std::chrono::milliseconds(1), [] { return !gpq.q.empty(); });   // retry the hand-over
++            else gpq.cv.wait(lk, [] { return !gpq.q.empty(); });
++            if (gpq.q.empty()) { lk.unlock(); if (!g_draining) gp_submit(); continue; }
 +            size_t n = std::min<size_t>(gpq.q.size(), 256);
 +            batch.assign(gpq.q.begin(), gpq.q.begin() + (ptrdiff_t)n);
 +            gpq.busy = true;
 +        }
 +        // no hardware lock: the parser's state is this thread's own (the game's thread only reads it after a drain),
 +        // the PE registers are atomic, and a wait for the renderer must not hold up the game's MMIO
++        gp_set(1);
 +        for (auto& b : batch) feed(b.b, 32);
 +        {
 +            std::lock_guard<std::mutex> lk(gpq.mx);
@@ -405,7 +432,9 @@ index f3b4379..89956f7 100644
 +            last = std::chrono::steady_clock::now();
 +            rt_log("gp: %llu bursts parsed, queue %zu, pe_ctrl %X, rec %zu", (unsigned long long)parsed.load(), gpq.q.size(), (unsigned)pe_ctrl.load(), rec.size());
 +        }
-+        if (submit_pending) submit_record(false);        // this thread may wait for the renderer
++        gp_set(2);
++        gp_submit();
++        gp_set(0);
 +        {
 +            std::lock_guard<std::mutex> lk(gpq.mx);
 +            gpq.busy = false;
@@ -415,11 +444,13 @@ index f3b4379..89956f7 100644
 +}
 +
 +// the game's thread, before it reads back from the renderer (not under the hardware lock)
-+static void gp_drain() {
++GpDrain::GpDrain() {
 +    if (!g_gpthread) return;
++    ++g_draining;
 +    std::unique_lock<std::mutex> lk(gpq.mx);
 +    gpq.idle.wait(lk, [] { return gpq.q.empty() && !gpq.busy; });
 +}
++GpDrain::~GpDrain() { if (g_gpthread) --g_draining; }
 +
  void gx_init() {
      video = video_enabled();
@@ -433,16 +464,21 @@ index f3b4379..89956f7 100644
  }
  
  // While the renderer is behind, the game's thread waits here; the console's
-@@ -753,7 +856,7 @@ static void submit_record(bool may_keep) {
+@@ -753,7 +887,12 @@ static void submit_record(bool may_keep) {
      }
  }
  
 -void gx_submit_pending() { submit_record(true); }
-+void gx_submit_pending() { if (!g_gpthread) submit_record(true); }
++void gx_submit_pending() {
++    if (!g_gpthread) { submit_record(true); return; }
++    // the renderer is far behind: the game waits here, as it did in video_submit (not with interrupts off)
++    while (g_rec_bytes.load(std::memory_order_relaxed) > kRecLimit && (!t_ppc || (t_ppc->msr & 0x8000u)))
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++}
  
  // The write-gather pipe: CPU stores to 0xCC008000 collect in a 32-byte
  // buffer, and reach the FIFO in memory as 32-byte bursts, as on the console
-@@ -772,7 +875,7 @@ static void gp_run() {
+@@ -772,7 +911,7 @@ static void gp_run() {
      if (!(cp_reg16[1] & 1)) return;
      size_t k = 0;
      while (k < held.size() && !(bp_enabled() && held[k].addr == bp_addr())) {
@@ -451,7 +487,7 @@ index f3b4379..89956f7 100644
          ++k;
      }
      held.erase(held.begin(), held.begin() + (ptrdiff_t)k);
-@@ -788,13 +891,13 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+@@ -788,13 +927,13 @@ void gx_pipe_burst(const uint8_t* b, int n) {
          else pi_wptr = (pi_wptr & PI_WRAP) | a;
      }
      if (!linked()) return;
@@ -467,7 +503,7 @@ index f3b4379..89956f7 100644
      }
      if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
  }
-@@ -816,9 +919,9 @@ uint32_t gx_cp_read(uint32_t off, int size) {
+@@ -816,9 +955,9 @@ uint32_t gx_cp_read(uint32_t off, int size) {
          uint32_t wp = pi_wptr & PI_ADDR;
          switch (o) {
          case 0x00:                                       // overflow, underflow, GP read idle, command idle, breakpoint
@@ -480,7 +516,7 @@ index f3b4379..89956f7 100644
          case 0x34: return (uint16_t)wp;                  // write pointer
          case 0x36: return (uint16_t)(wp >> 16);
          case 0x38: return (uint16_t)gp_rptr();           // read pointer
-@@ -852,7 +955,8 @@ uint32_t gx_pe_read(uint32_t off, int) {
+@@ -852,7 +991,8 @@ uint32_t gx_pe_read(uint32_t off, int) {
  void gx_pe_write(uint32_t off, uint32_t v, int) {
      if (off == 0x0A) {
          uint16_t clear = (uint16_t)(v & 0xC);            // status bits: write 1 to clear
@@ -490,7 +526,7 @@ index f3b4379..89956f7 100644
      }
  }
  
-@@ -874,3 +978,4 @@ void gx_report() {
+@@ -874,3 +1014,4 @@ void gx_report() {
             (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
             (unsigned long long)st.readbacks);
  }
