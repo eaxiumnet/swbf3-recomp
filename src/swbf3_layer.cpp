@@ -27,6 +27,8 @@
 #include <vector>
 #include <algorithm>
 
+bool video_wants_motion();     // src/render/video.cpp: the R3 hooks feed only a temporal upscaler
+
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_alloc, o_expalloc, o_periodic, o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read;
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
@@ -508,6 +510,7 @@ void install() {
     if (std::getenv("SWBF3_STATS")) { std::setvbuf(stdout, nullptr, _IONBF, 0); std::thread(stats_main).detach(); }
     if (!std::getenv("SWBF3_NO_VIEW") && !pal_off) {
         o_palset = rt_override(0x803E2D30, "an item's palette matrices (+ their previous values into the FIFO, R3)", [](PPCContext& c) {
+            if (!video_wants_motion()) { o_palset(c); return; }
             ++pal_depth;
             pal_item = 0;
             o_palset(c);
@@ -530,7 +533,7 @@ void install() {
     if (!std::getenv("SWBF3_NO_VIEW"))
         o_view = rt_override(0x803E2678, "the pass's view (+ into the FIFO for the renderer)", [](PPCContext& c) {
             o_view(c);
-            view_to_fifo();
+            if (video_wants_motion()) view_to_fifo();
         });
     // SWBF3_TRACE_AT=T: the GX commands of the first frame after T seconds to gxtrace_N.txt (as F12)
     if (const char* e = std::getenv("SWBF3_TRACE_AT"))

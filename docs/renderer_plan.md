@@ -232,7 +232,11 @@ the reasoning.
 digit picks a major version), `--upscale-quality quality|balanced|performance|ultra|native` (1.5,
 1.7, 2.0, 3.0 or 1 times smaller per axis than the output) and `--render-scale F` (the scene's
 scale of the 640 x 528 EFB, fractional, for example 1.33; it overrides the quality). `linear` is the same split with a bilinear upscale. Without `--upscale`
-nothing changes. MSAA is turned off when upscaling.
+nothing changes. `--upscale` without `--renderer` draws with Vulkan, because GL is the default
+and has no upscaler. MSAA is turned off when upscaling. The game layer's R3 hooks
+(`view_to_fifo` and the palette's previous values) only write to the FIFO when the renderer is
+Vulkan with an FSR upscaler (`video_wants_motion()`). Otherwise they only call the original
+function.
 
 **Targets.** The EFB at the output scale (`out_t`) and the scene at the render scale (`scene_t`,
 for example 853 x 704 for 1280 x 1056 at quality). The scene's EFB copies are taken from
@@ -337,7 +341,8 @@ Debugging:
     FSR 3.1.6 gives 92.5 and FSR 4.1.2 gives 93.7, so that is FSR 2.3.4. Neither the colourspace
     flags nor alpha restored after the upscale changed it. Not explained.
   * No reactive mask, so particles and translucent draws may ghost.
-  * The faction-select menu (a 3D background behind UI) was not checked after the scissor rule.
+  * Menus with a 3D background behind their UI (Play, Arcade, the planet select) were checked
+    under FSR 2 quality in a match walk. The UI is as sharp as native.
 
 **DLSS and XeSS** (not integrated): see §3.5.
 
