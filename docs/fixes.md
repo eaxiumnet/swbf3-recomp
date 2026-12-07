@@ -255,10 +255,12 @@ The table is from the fixes build `606c2ac` (09:25).  A `wiiboot` built from the
 (`0a7a13b`, with the wiikit local patch and the merged config) does **not** pass: bf1_end1 loads, the
 match starts (space 5), then at ~120 s it stops with `wiikit: host access violation at 0000000065850000`
 (`recomp_fixes/run_merge/convmap_bf1_end1/log_merged_default_config.txt`).  That binary used the fixes
-build's generated code, which predates the `8048ACA4` slot: the interrupt guard was inert ("no hook
-slot").  With the fixes config it ran 180 s cleanly (8,245 frames); a rebuild with the merged hook
-table regenerated is the next check.  The branch must not land on master until this is fixed; the
-table remains the fixes build's result.  Reproduce one map from this worktree:
+build's generated code, which predates the `8048ACA4` slot (the guard was inert).  Regenerating the
+code with the merged hook table and rebuilding did not change the outcome: the default config still
+host-violates at ~120 s (`0x65400000`).  With the fixes config the same binary runs 180 s cleanly
+(8,245 frames), and ART-only and scoreboard-only configs also pass 180 s.  The sound-page hook
+(`800D86E8`) and hook combinations are the remaining suspects.  The branch must not land on master
+until this is fixed; the table remains the fixes build's result.  Reproduce one map from this worktree:
 
 ```sh
 cd /c/Users/Support/Downloads/SWBF3_work/recomp_l4
