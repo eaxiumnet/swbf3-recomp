@@ -207,7 +207,7 @@ enum { kRemote = 0, kNunchuk = 1, kNunchukRoll = 3,               // query: A Re
 std::atomic<uint32_t> g_pulse{0};        // pending: bit query * 8 + id
 uint32_t g_active = 0;                    // this poll's (game thread only)
 uint32_t g_dev = 0;                       // SWBF3_INPUTLOG: the device seen
-PPCFunc o_poll, o_query, o_queryb, o_btn;
+PPCFunc o_poll, o_query, o_queryb, o_btn, o_music;
 // a motion query (chan 0): answered from the pulses, else by the detector
 void answer(PPCContext& c, int q, PPCFunc orig) {
     uint32_t id = c.r[5];
@@ -490,6 +490,13 @@ void install() {
                 }
             }
             (void)n;
+        });
+    // SWBF3_MUSICLOG=1: each script_setMusic(name): the music the scripts ask for
+    // (the stream itself is chosen lower down, in the sound system)
+    if (std::getenv("SWBF3_MUSICLOG"))
+        o_music = rt_override(0x80335C24, "script_setMusic (log)", [](PPCContext& c) {
+            rt_log("music: setMusic(\"%s\")", c.r[3] ? guest_str(c.r[3]).c_str() : "");
+            o_music(c);
         });
     // SWBF3_PULSE="T:Q:ID;...": at T seconds, answer query Q (0 Remote gesture,
     // 1 Nunchuk gesture, 3 Nunchuk roll) ID, as an action would (tests)
