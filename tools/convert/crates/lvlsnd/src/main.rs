@@ -205,6 +205,11 @@ fn run(args: &[String], extract: bool) -> R {
                     b.samples.len(),
                     b.data.len()
                 );
+                if b.data.is_empty() {
+                    // BF1 PC map banks list samples that live in Sound/common.bnk
+                    println!("    (no sample data here: references to another bank, e.g. common.bnk)");
+                    continue;
+                }
                 let mut used: HashSet<String> = HashSet::new();
                 for s in &b.samples {
                     let (name, src) = if let Some((n, src)) = dict.get(&s.id) {
@@ -223,25 +228,32 @@ fn run(args: &[String], extract: bool) -> R {
                         file = format!("{file}__{:08x}", s.id);
                         used.insert(file.clone());
                     }
-                    let Some(raw) = b.raw(s) else { continue };
-                    let pcm = if b.channels <= 1 { zero::adpcm::decode(b.format, raw) } else { None };
-                    let secs = pcm.as_ref().map(|p| p.len() as f64 / s.frequency.max(1) as f64).unwrap_or(0.0);
-                    let rel = format!("{stem}/{}/{file}.wav", sanitize(&bname));
-                    let written = match (&out_dir, &pcm, extract) {
-                        (Some(o), Some(p), true) => {
-                            let path = o.join(&rel);
-                            std::fs::create_dir_all(path.parent().unwrap())?;
-                            std::fs::write(&path, Wav::mono(s.frequency, p.clone()).to_bytes())?;
-                            rel.clone()
-                        }
-                        (_, None, _) => format!("(not decoded: format {} channels {})", b.format, b.channels),
-                        _ => String::new(),
-                    };
-                    let _ = writeln!(
-                        index,
-                        "{stem}\t{bname}\t{kind}\t{:08x}\t{name}\t{src}\t{}\t{}\t{}\t{secs:.3}\t{written}",
-                        s.id, b.format, b.channels, s.frequency
-                    );
+                    // one WAV per substream (BF1 PC music streams hold two tracks)
+                    for sub in 0..b.substreams {
+                        let Some(raw) = b.substream(s, sub) else { continue };
+                        let pcm = zero::adpcm::decode_channels(b.format, b.channels, b.block, &raw);
+                        let nch = b.channels.max(1) as u16;
+                        let secs =
+                            pcm.as_ref().map(|p| p.len() as f64 / nch as f64 / s.frequency.max(1) as f64).unwrap_or(0.0);
+                        let sfx = if b.substreams > 1 { format!("__sub{sub}") } else { String::new() };
+                        let rel = format!("{stem}/{}/{file}{sfx}.wav", sanitize(&bname));
+                        let written = match (&out_dir, &pcm, extract) {
+                            (Some(o), Some(p), true) => {
+                                let path = o.join(&rel);
+                                std::fs::create_dir_all(path.parent().unwrap())?;
+                                let w = Wav { rate: s.frequency, channels: nch, samples: p.clone() };
+                                std::fs::write(&path, w.to_bytes())?;
+                                rel.clone()
+                            }
+                            (_, None, _) => format!("(not decoded: format {} channels {})", b.format, b.channels),
+                            _ => String::new(),
+                        };
+                        let _ = writeln!(
+                            index,
+                            "{stem}\t{bname}\t{kind}\t{:08x}\t{name}{sfx}\t{src}\t{}\t{}\t{}\t{secs:.3}\t{written}",
+                            s.id, b.format, b.channels, s.frequency
+                        );
+                    }
                 }
             }
         }

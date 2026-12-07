@@ -31,6 +31,12 @@ pub struct Bank<'a> {
     pub name: u32,
     pub format: u32,
     pub channels: u32,
+    /// Streams: independent tracks stored interleaved in `interleave`-byte chunks
+    /// (BF1 PC music has 2: both played, one at a time).
+    pub substreams: u32,
+    pub interleave: u32,
+    /// Streams: block size (16 KiB). PS2 stereo streams alternate a left and a right block.
+    pub block: u32,
     pub samples: Vec<Sample>,
     pub data: &'a [u8],
 }
@@ -38,6 +44,22 @@ pub struct Bank<'a> {
 impl<'a> Bank<'a> {
     pub fn raw(&self, s: &Sample) -> Option<&'a [u8]> {
         self.data.get(s.offset..s.offset.checked_add(s.size)?)
+    }
+
+    /// The bytes of one substream of a segment (the whole segment when there is one).
+    pub fn substream(&self, s: &Sample, sub: u32) -> Option<Vec<u8>> {
+        let raw = self.raw(s)?;
+        let (n, il) = (self.substreams as usize, self.interleave as usize);
+        if n <= 1 || il == 0 {
+            return Some(raw.to_vec());
+        }
+        let mut out = Vec::with_capacity(raw.len() / n);
+        for (i, chunk) in raw.chunks(il).enumerate() {
+            if i % n == sub as usize {
+                out.extend_from_slice(chunk);
+            }
+        }
+        Some(out)
     }
 }
 
@@ -62,6 +84,9 @@ fn parse_bank<'a>(c: &Chunk<'a>, is_stream: bool) -> Option<Bank<'a>> {
     let name = hget(fnv("name"))?;
     let format = hget(fnv("format")).unwrap_or(1);
     let channels = hget(fnv("numchannels")).unwrap_or(1);
+    let substreams = hget(fnv("numsubstreams")).unwrap_or(1).max(1);
+    let interleave = hget(0x740F_DB0C).unwrap_or(0); // key name not recovered (openbf)
+    let block = hget(0x182F_D58D).unwrap_or(0x4000); // key name not recovered (openbf)
 
     let markers: Vec<usize> =
         pairs.iter().enumerate().filter(|(_, (_, v))| *v == h_sample).map(|(i, _)| i).collect();
@@ -96,7 +121,7 @@ fn parse_bank<'a>(c: &Chunk<'a>, is_stream: bool) -> Option<Bank<'a>> {
             None => false,
         },
     });
-    Some(Bank { is_stream, name, format, channels, samples, data })
+    Some(Bank { is_stream, name, format, channels, substreams, interleave, block, samples, data })
 }
 
 /// A chunk worth descending into when looking for sound content: `lvl_`

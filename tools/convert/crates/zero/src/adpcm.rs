@@ -63,12 +63,64 @@ pub fn decode_ima(adpcm: &[u8]) -> Vec<i16> {
     out
 }
 
+/// Stereo IMA ADPCM (PC/Xbox streams): 72-byte blocks = left header, right header, then the
+/// two channels' 4-byte data words taking turns (openbf `mungefs/src/stream.rs` notes).
+/// Returns interleaved L/R samples, 64 frames per block.
+pub fn decode_ima_stereo(adpcm: &[u8]) -> Vec<i16> {
+    let mut out = Vec::with_capacity(adpcm.len() / 72 * 128);
+    let mut ch = [[0u8; 36]; 2];
+    for blk in adpcm.chunks_exact(72) {
+        for c in 0..2 {
+            ch[c][..4].copy_from_slice(&blk[c * 4..c * 4 + 4]);
+            for w in 0..8 {
+                let src = 8 + (w * 2 + c) * 4;
+                ch[c][4 + w * 4..8 + w * 4].copy_from_slice(&blk[src..src + 4]);
+            }
+        }
+        let (l, r) = (decode_ima(&ch[0]), decode_ima(&ch[1]));
+        for i in 0..l.len() {
+            out.push(l[i]);
+            out.push(r[i]);
+        }
+    }
+    out
+}
+
 /// Decode one mono sample of a bank or stream by its `format`.
 pub fn decode(format: u32, raw: &[u8]) -> Option<Vec<i16>> {
     match format {
         1 => Some(decode_vag(raw)),
         2 => Some(raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()),
         4 | 5 => Some(decode_ima(raw)),
+        _ => None,
+    }
+}
+
+/// PS2 stereo stream: `block`-byte runs of SPU2 ADPCM, a left block then a right block
+/// (openbf `audio/src/stream.rs`, measured on BF1 NAB.LVL). Returns interleaved L/R.
+pub fn decode_vag_stereo(raw: &[u8], block: usize) -> Vec<i16> {
+    let (mut l, mut r) = (Vec::new(), Vec::new());
+    for (i, b) in raw.chunks(block.max(16)).enumerate() {
+        if i % 2 == 0 { l.extend_from_slice(b) } else { r.extend_from_slice(b) }
+    }
+    let (l, r) = (decode_vag(&l), decode_vag(&r));
+    let n = l.len().min(r.len());
+    let mut out = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        out.push(l[i]);
+        out.push(r[i]);
+    }
+    out
+}
+
+/// Decode a sample or segment with `channels` interleaved channels, where supported
+/// (mono: every format; stereo: IMA, and PS2 ADPCM in `block`-byte runs). Returns
+/// interleaved samples.
+pub fn decode_channels(format: u32, channels: u32, block: u32, raw: &[u8]) -> Option<Vec<i16>> {
+    match channels {
+        0 | 1 => decode(format, raw),
+        2 if format == 4 || format == 5 => Some(decode_ima_stereo(raw)),
+        2 if format == 1 => Some(decode_vag_stereo(raw, block as usize)),
         _ => None,
     }
 }
