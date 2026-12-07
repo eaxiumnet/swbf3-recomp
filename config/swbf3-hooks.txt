@@ -21,3 +21,25 @@ MIXInit                      # A1: its table is sized for the voice count
 80468248   # inputHW_PollControllers: wraps the poll for those
 8046AF8C   # inputHW_MotionQueryB: Nunchuk rolls from PC actions
 803AAE2C   # inputButtonPressed: SWBF3_INPUTLOG
+# RL bridge (src/swbf3_rl.cpp, docs/rlgym.md)
+8000772C   # AI state SetLabel (fmt, ...): the AI states and their labels (CBFAIPilotState::NeedsToLand in the table)
+801331F8   # CPlayerInputMapper::GetFloat(mapper, name): an agent's analogue actions
+80009D98   # CPlayerInputMapper::GetBool(mapper, id)
+800FD568   # mapper button read (mapper, name) (GetPlayerDataHandle in the table): an agent's buttons
+8015BDE0   # player_state_on_foot::vf15 (state, prop, mapper, out[2]): the on-foot move vector
+80163AA0   # CBFPlayerProp::Tick: per-soldier, per-frame census (RL bridge)
+801736B0   # command_post_prop::vf10 (the CP tick): command posts for observations
+8007E910   # CHealthComponent::Kill: death events
+8030E7D8   # CSpawnProp::DoSpawn: spawn events
+8030EA48   # CSpawnProp::ForceSpawn
+80165AC8   # CBFPlayerProp::GetVehicleDriveInputs: vehicle actions (phase 2)
+# frame-cost probes (SWBF3_RL_PROF=1, docs/rlgym.md "Where a headless frame goes"): engineTick and its parts
+8037E370   # engineTick
+8037E1EC   # engineTick part (game update?)
+803B5D44   # engineTick part (scene render?)
+803D34FC   # engineTick part
+803EA5B8   # hwPresentFrame
+80380A28   # gfx (frame-end wait on the GP position)
+803CBF84   # engineTick part
+803DA4F4   # engineTick part
+803A94B8   # engineTick part (input)

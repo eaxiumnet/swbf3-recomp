@@ -1,0 +1,132 @@
+"""Swbf3Env: a Gymnasium env over one wiiboot process (headless, lockstep, fast clock).
+
+    env = Swbf3Env('rl0', obs=GoalObs(2), act=MoveParser(), reward=GoalProgressReward(),
+                   done=[GoalReachedCondition(), TimeoutCondition(150)], setter=RandomGoalSetter())
+    obs, info = env.reset(); obs, r, term, trunc, info = env.step(env.action_space.sample()); env.close()
+
+The first reset boots the game (hard reset: a process start and the scripted menu walk into Instant Action,
+real time until the match is up, then the fast clock) and waits for the local player to spawn. Later resets
+are episode resets inside the running match: the state setter picks a new goal; a dead agent is respawned
+(A on the spawn screen) first. The agent drives the local player through its input mapper (bridge slot -2).
+"""
+import random, time
+
+import gymnasium as gym
+import numpy as np
+
+from . import bridge as B, launch
+from .components import GameState
+
+
+class Swbf3Env(gym.Env):
+    metadata = {'render_modes': []}
+
+    def __init__(self, name='rl0', obs=None, act=None, reward=None, done=(), setter=None, frame_skip=4, fast=True,
+                 exe=launch.EXE, script=launch.TATOOINE, extra_env=None, boot_timeout=400.0, log=False):
+        self.name, self.obs_builder, self.parser, self.reward_fn = name, obs, act, reward
+        self.dones, self.setter, self.frame_skip, self.fast = list(done), setter, frame_skip, fast
+        self.exe, self.script, self.extra_env, self.boot_timeout, self.log = exe, script, extra_env or {}, boot_timeout, log
+        self.observation_space, self.action_space = obs.space, act.space
+        self.proc = self.br = self.state = None
+        self.seq = None
+        self.rng = random.Random()
+        self.last_action = None
+        self.timing = {}
+
+    # ---- process -----------------------------------------------------------------------------
+    def boot(self):
+        t0 = time.monotonic()
+        self.br = B.Bridge(self.name)
+        self.br.configure(lockstep=False, frame_skip=self.frame_skip, fast=False)   # menus at real time
+        env = {'SWBF3_RL': self.name, **self.extra_env}
+        if self.log:
+            env['SWBF3_RL_LOG'] = '1'
+        d = launch.make_run_dir(self.name)
+        self.proc = launch.Proc(d, exe=self.exe, script=self.script, env=env)
+        end = t0 + self.boot_timeout
+        while not (self.br.ready() and self.br.sh.match and self._local_spawned()):
+            if time.monotonic() > end or not self.proc.alive():
+                raise RuntimeError(f'boot failed (alive={self.proc.alive()}); see {d / "log.txt"}')
+            time.sleep(0.25)
+        self.br.check()
+        self.timing['boot_to_spawn_s'] = time.monotonic() - t0
+        self.timing['boot_guest_s'] = self.br.sh.guest_time
+        self.br.configure(lockstep=True, frame_skip=self.frame_skip, fast=self.fast)
+        self.seq = self.br.wait_obs(alive=self.proc.alive)
+
+    def _local_spawned(self):
+        u = self.br.local()
+        return u is not None and (u.flags & B.F_POS) and (u.flags & B.F_ALIVE) and any(abs(x) > 1e-3 for x in u.pos)
+
+    def _advance(self):
+        """Hand the pending action to the game and wait for the next observation."""
+        self.br.release(self.seq)
+        self.seq = self.br.wait_obs(alive=self.proc.alive)
+
+    def _neutral(self, wii=0):
+        a = self.br.sh.act[0]
+        a.slot, a.buttons, a.move_fb, a.move_lr, a.look_lr, a.look_ud, a.wii_buttons = B.SLOT_LOCAL, 0, 0, 0, 0, 0, wii
+
+    # ---- gym API -----------------------------------------------------------------------------
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        if seed is not None:
+            self.rng.seed(seed)
+        if self.proc is None or not self.proc.alive():
+            self.boot()
+        t0 = time.monotonic()
+        # a dead agent: A on the spawn screen (pulsed) until it is back
+        n = 0
+        while not self._local_spawned():
+            self._neutral(B.WII_A if (n // 8) % 2 == 0 else 0)
+            self._advance()
+            n += 1
+            if n > 60 * 60:
+                raise RuntimeError('the agent did not respawn in 60 s of game time')
+        self._neutral()
+        self.state = GameState.read(self.br.sh, 0)
+        self.setter.reset(self.state, self.rng)
+        for d in self.dones:
+            d.reset(self.state)
+        self.reward_fn.reset(self.state)
+        self.obs_builder.reset(self.state)
+        self.last_action = None
+        self.timing['episode_reset_s'] = time.monotonic() - t0
+        return self.obs_builder.build(self.state, None), {'respawn_steps': n}
+
+    def step(self, action):
+        a = self.br.sh.act[0]
+        a.slot, a.wii_buttons = B.SLOT_LOCAL, 0
+        self.parser.parse(action, a)
+        self._advance()
+        prev = self.state
+        self.state = GameState.read(self.br.sh, prev.step + 1, prev.goal)
+        if self.state.agent is None:                # the local player has no soldier this frame (dead, between lives)
+            self.state.agent = prev.agent
+            self.state.agent.alive = False
+        r = self.reward_fn.get_reward(self.state, prev)
+        term = any(d.is_done(self.state) for d in self.dones if not d.truncation)
+        trunc = any(d.is_done(self.state) for d in self.dones if d.truncation)
+        self.last_action = np.asarray(action, np.float32) if not isinstance(action, dict) else None
+        info = {'guest_time': self.state.guest_time, 'frame': self.state.frame}
+        return self.obs_builder.build(self.state, self.last_action), float(r), term, trunc, info
+
+    def speed(self):
+        """Game seconds per wall second since boot, and since the fast clock went on."""
+        sh = self.br.sh
+        return {'guest_s': sh.guest_time, 'wall_s': sh.wall_time, 'skipped_s': sh.skipped_time}
+
+    def close(self):
+        if self.br is not None and self.br.ready():
+            self.br.sh.quit = 1
+            self.br.sh.lockstep = 0
+            self.br.release(self.br.sh.seq_obs)
+        if self.proc is not None:
+            t = time.monotonic()
+            while self.proc.alive() and time.monotonic() - t < 3:
+                time.sleep(0.05)
+            self.proc.kill()
+            self.proc = None
+        if self.br is not None:
+            self.br.close()
+            self.br = None

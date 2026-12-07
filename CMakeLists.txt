@@ -52,7 +52,8 @@ if(SDL3_FOUND)
     target_compile_options(wiikit_core PRIVATE -g)
   endif()
   add_executable(wiiboot ${_rt}/wiiboot.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/swbf3_layer.cpp
-               ${CMAKE_CURRENT_SOURCE_DIR}/src/swbf3_audio.cpp)
+               ${CMAKE_CURRENT_SOURCE_DIR}/src/swbf3_audio.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/src/swbf3_rl.cpp)
   target_link_libraries(wiiboot wiikit_core wiikit_hw recomp)
   if(WIN32)
     target_link_libraries(wiiboot winmm)

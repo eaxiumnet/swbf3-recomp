@@ -250,9 +250,63 @@ index f3b4379..5a56904 100644
  }
 +void gx_set_fifo_overflow(bool on) { g_fifo_overflow = on; }
 diff --git a/runtime/hw.cpp b/runtime/hw.cpp
-index fbd8e9f..715adec 100644
+index fbd8e9f..e876123 100644
 --- a/runtime/hw.cpp
 +++ b/runtime/hw.cpp
+@@ -198,7 +198,7 @@ void dsp_receive(uint32_t m) {                       // a mail from the CPU, tak
+             dsp_cmdlist_next = false;
+             ax_command_list(m);
+             ++dsp_frames;
+-            dbg_cmdlist = std::chrono::steady_clock::now();
++            dbg_cmdlist = GuestClock::now();
+             dsp_send(0xDCD10002, true);
+         } else if ((m >> 16) == 0xBABE) {
+             dsp_cmdlist_next = true;
+@@ -215,7 +215,7 @@ void dsp_cr_write(uint16_t v) {
+     uint16_t old = dsp_cr;
+     if (dsp_dbg) rt_log("dsp: control %04X -> %04X", old, v);
+     uint16_t keep = (uint16_t)(old & (DSP_AIDINT | DSP_ARINT | DSP_DSPINT) & ~v);  // write 1 to clear
+-    if ((old & DSP_AIDINT) && (v & DSP_AIDINT)) aid_acked = std::chrono::steady_clock::now();
++    if ((old & DSP_AIDINT) && (v & DSP_AIDINT)) aid_acked = GuestClock::now();
+     keep |= old & DSP_DMA;                           // read only: an ARAM DMA runs
+     dsp_cr = (uint16_t)((v & ~(DSP_AIDINT | DSP_ARINT | DSP_DSPINT | DSP_RES | DSP_PIINT | DSP_DMA)) | keep);
+     if (v & DSP_RES) {
+@@ -253,7 +253,7 @@ void dsp_ar_dma() {
+         dsp_ar[4] &= 0x8000;
+         dsp_ar[5] = 0;
+         ar_busy = true;
+-        ar_done = std::chrono::steady_clock::now() + std::chrono::nanoseconds((cnt / 32 + 1) * 506);
++        ar_done = GuestClock::now() + std::chrono::nanoseconds((cnt / 32 + 1) * 506);
+         dsp_cr |= DSP_DMA;
+         return;
+     }
+@@ -263,7 +263,7 @@ void dsp_ar_dma() {
+ // (control & 0x7FFF) * 32 bytes of 16-bit stereo plays at the AI's DMA rate;
+ // the AID interrupt comes as a block starts, the SDK's cue to queue the
+ // next one (AX mixes a frame per block).
+-using HostClock = std::chrono::steady_clock;
++using HostClock = GuestClock;                         // guest time: device timings follow the fast clock
+ bool ai_dma_on = false;
+ HostClock::time_point ai_dma_next, ai_dma_block_start;
+ std::chrono::nanoseconds ai_dma_period{0};
+@@ -297,7 +297,7 @@ void ai_dma_block() {                                // a block starts: its samp
+         // WIIKIT_AUDIODBG: where the game was while it did not mix
+         static bool dbg = std::getenv("WIIKIT_AUDIODBG") != nullptr;
+         if (dbg) {
+-            auto now = std::chrono::steady_clock::now();
++            auto now = GuestClock::now();
+             auto ms = [&](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(now - t).count(); };
+             rt_log("audio: a block without its AX frame (%.3f s): AI interrupt raised %.1f ms ago, acknowledged %.1f ms ago, "
+                    "last command list %.1f ms ago; DSP control %04X, %zu mails to the CPU",
+@@ -521,7 +521,7 @@ bool di_irq() {
+ void di_command() {                                  // TSTART: the command starts
+     uint32_t len = (di[DI_CMD0] >> 24) == 0xA8 ? di[DI_LEN] & ~31u : 0;
+     di_busy = true;
+-    di_done = std::chrono::steady_clock::now() + std::chrono::microseconds(1000 + len / 16);
++    di_done = GuestClock::now() + std::chrono::microseconds(1000 + len / 16);
+ }
+ void di_finish() {                                   // its time has passed: its effect, the interrupt
+     uint32_t cmd = di[DI_CMD0] >> 24;
 @@ -1029,3 +1029,11 @@ void hw_init() {
      if (g_gamecube) aram.assign(0x01000000, 0);
      vi_frame_tb = os_tb_now();
@@ -266,14 +320,16 @@ index fbd8e9f..715adec 100644
 +    ++dsp_frames;
 +}
 diff --git a/runtime/ios.cpp b/runtime/ios.cpp
-index d01a105..00f8539 100644
+index d01a105..901fe47 100644
 --- a/runtime/ios.cpp
 +++ b/runtime/ios.cpp
-@@ -53,7 +53,14 @@ struct Ctrl {
+@@ -52,8 +52,15 @@ struct Ctrl {
+     uint32_t ppc() const { return iy2 << 5 | iy1 << 4 | x2 << 3 | y1 << 2 | y2 << 1 | (uint32_t)x1; }
  } ctrl;
  uint32_t ppc_msg = 0, arm_msg = 0, irq_flags = 0, irq_mask = IRQ_IPC;
- using Clock = std::chrono::steady_clock;
+-using Clock = std::chrono::steady_clock;
 -constexpr auto kReplyLatency = std::chrono::microseconds(50);
++using Clock = GuestClock;
 +// A port may need a longer reply time (ios_set_reply_latency; WIIKIT_IOS_LATENCY_US
 +// overrides): a game whose own bookkeeping after an async call takes longer
 +// than 50 us between interrupt checks loses the completion (SWBF3's loader).
@@ -336,8 +392,101 @@ index c544428..e2e8d05 100644
  // Load a DOL's text and data sections at their addresses and clear its bss.
  // Returns the entry point, or 0 on failure.
  uint32_t mem_load_dol(const char* path);
+diff --git a/runtime/os.cpp b/runtime/os.cpp
+index 0030031..239067d 100644
+--- a/runtime/os.cpp
++++ b/runtime/os.cpp
+@@ -25,6 +25,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <condition_variable>
++#include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <mutex>
+@@ -236,8 +237,20 @@ void hle_leave(PPCContext&) {
+ // ---- time ------------------------------------------------------------------------------------
+ // The time base runs at a quarter of the bus clock: 60.75 MHz on the Wii,
+ // 40.5 MHz on the GameCube.
+-using Clock = std::chrono::steady_clock;
++// Guest time is GuestClock (rt.h): the host's steady clock, moved on over the
++// guest's idle time in fast mode (WIIKIT_FAST=1: a run with no video or audio
++// device to keep pace with) and stopped while paused (os_clock_pause).
++using Clock = GuestClock;
+ Clock::time_point g_t0;
++std::atomic<bool> g_fast{false}, g_paused{false};
++std::atomic<int64_t> g_skip_ns{0};               // guest minus host time
++std::atomic<int64_t> g_frozen_ns{0};             // guest time while paused
++std::atomic<int64_t> g_skipped_total{0};         // idle time skipped (fast mode)
++std::atomic<bool> g_spin_wait{false};             // the guest spins until an event (os_guest_spin_wait)
++int64_t host_ns() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++extern std::atomic<bool> g_idle_waiting;
+ std::atomic<int64_t> g_tb_offset{0};
+ std::mutex g_clock_mx;                           // the decrementer's state
+ bool g_dec_armed = false;
+@@ -293,6 +306,15 @@ void clock_sleep(Clock::time_point wake) {
+     for (;;) {
+         auto left = wake - Clock::now();
+         if (left <= nanoseconds(0) || g_kick.exchange(false)) return;
++        if (g_paused.load()) { clock_block(milliseconds(1)); continue; }
++        // fast mode: the guest only waits for an interrupt, so its time jumps
++        // to the next event (ppc_idle kicks the clock when it starts waiting)
++        if (g_fast.load(std::memory_order_relaxed) && ((g_idle_waiting.load() && !g_ppc_pending.load()) || g_spin_wait.exchange(false))) {
++            int64_t d = duration_cast<nanoseconds>(left).count();
++            g_skip_ns += d;
++            g_skipped_total += d;
++            return;
++        }
+         if (left > clock_margin + microseconds(100)) clock_block(duration_cast<nanoseconds>(left - clock_margin));
+         else std::this_thread::yield();
+     }
+@@ -439,6 +461,7 @@ void ppc_idle(PPCContext& c) {
+     if (c.msr & MSR_EE) hw_cpu_idle();
+     if (!g_ppc_pending.load(std::memory_order_relaxed) && (c.msr & MSR_EE)) {
+         g_idle_waiting.store(true, std::memory_order_seq_cst);
++        if (g_fast.load(std::memory_order_relaxed)) clock_kick();
+         if (!g_ppc_pending.load(std::memory_order_seq_cst)) idle_wait();
+         g_idle_waiting.store(false, std::memory_order_relaxed);
+     }
+@@ -466,8 +489,34 @@ void ppc_unimplemented(PPCContext& c, uint32_t addr, const char* what) {
+     rt_die("%s at %s", what, rt_name(addr).c_str());
+ }
+ 
++GuestClock::time_point GuestClock::now() {
++    int64_t ns = g_paused.load() ? g_frozen_ns.load() : host_ns() + g_skip_ns.load();
++    return time_point(std::chrono::duration_cast<duration>(std::chrono::nanoseconds(ns)));
++}
++void os_clock_pause(bool on) {
++    if (on == g_paused.load()) return;
++    if (on) {
++        g_frozen_ns = host_ns() + g_skip_ns.load();
++        g_paused = true;
++    } else {
++        g_skip_ns = g_frozen_ns.load() - host_ns();   // before g_paused: no reader sees time go back
++        g_paused = false;
++    }
++    clock_kick();
++}
++void os_set_fast(bool on) { g_fast = on; clock_kick(); }
++void os_guest_spin_wait() {
++    if (!g_fast.load(std::memory_order_relaxed)) return;
++    if (!g_spin_wait.exchange(true)) clock_kick();   // one kick per skip: a stream of kicks would keep
++                                                     // the clock recomputing and never skipping
++}
++bool os_fast() { return g_fast.load(); }
++double os_guest_seconds() { return std::chrono::duration<double>(Clock::now() - g_t0).count(); }
++double os_skipped_seconds() { return (double)g_skipped_total.load() * 1e-9; }
++
+ void os_install() {
+     g_t0 = Clock::now();
++    if (const char* f = std::getenv("WIIKIT_FAST")) g_fast = std::atoi(f) != 0;
+ #ifdef _WIN32
+     timeBeginPeriod(1);
+     // Out of the foreground Windows 11 may throttle the process (EcoQoS) and
 diff --git a/runtime/rt.h b/runtime/rt.h
-index daf73d5..bfe4591 100644
+index daf73d5..3bd48a5 100644
 --- a/runtime/rt.h
 +++ b/runtime/rt.h
 @@ -26,6 +26,17 @@ void rt_backtrace(const PPCContext& c, FILE* out, int max = 24);
@@ -358,7 +507,36 @@ index daf73d5..bfe4591 100644
  
  // ---- rso.cpp ----------------------------------------------------------------------------
  // RSO modules: the run-time address of a loaded module's code -> the virtual
-@@ -88,6 +99,11 @@ std::chrono::steady_clock::time_point hw_tick();   // timed device events; retur
+@@ -62,6 +73,28 @@ void os_install();                                // hooks, time
+ void os_start_main(uint32_t entry);               // run __start on a guest host thread, and return
+ void os_raise();                                  // a device changed its interrupt line
+ uint64_t os_tb_now();                             // guest time base now
++// Guest time (os.cpp): the clock the time base and the devices keep. The
++// host's steady clock; in fast mode (WIIKIT_FAST=1, os_set_fast) it jumps over
++// the time the guest only waits for an interrupt, so a run with no video or
++// audio goes as fast as the host computes frames; os_clock_pause stops it (a
++// port's agent bridge choosing actions). Its time_point is steady_clock's type.
++struct GuestClock {
++    using duration = std::chrono::steady_clock::duration;
++    using rep = duration::rep;
++    using period = duration::period;
++    using time_point = std::chrono::steady_clock::time_point;
++    static constexpr bool is_steady = true;
++    static time_point now();
++};
++void os_set_fast(bool on);
++bool os_fast();
++void os_clock_pause(bool on);
++// A port's hook in a loop where the guest spins until a device event (a
++// frame-end wait on the GP position, say): in fast mode its time jumps to the
++// next event, as in the idle loop.
++void os_guest_spin_wait();
++double os_guest_seconds();                         // since os_install
++double os_skipped_seconds();                       // idle time skipped in fast mode
+ void os_watch(int seconds);                       // report the running thread periodically
+ void os_profile();                                // WIIKIT_PROFILE: sample the guest code (=render: the renderer), list the hot functions
+ 
+@@ -88,6 +121,11 @@ std::chrono::steady_clock::time_point hw_tick();   // timed device events; retur
  extern bool g_mmio_log;                            // log every first access to a register
  
  // ---- the Wii Remote (wpad.cpp) -------------------------------------------------------
@@ -370,7 +548,7 @@ index daf73d5..bfe4591 100644
  void wpad_install();                               // WPAD/KPAD hooks
  // KPADStatus's size in the game's SDK (KPADRead fills whole samples): 0xF0
  // by default; the SDKs of 2006-07 have 0x84. The fields up to 0x5F agree.
-@@ -109,6 +125,8 @@ void wpad_filter_classic(int chan, ClassicState& s);  // the port's filter, if i
+@@ -109,6 +147,8 @@ void wpad_filter_classic(int chan, ClassicState& s);  // the port's filter, if i
  void ax_command_list(uint32_t addr);               // the AX micro-code: mix one frame
  uint8_t aram_read(uint32_t addr);                  // the GameCube's ARAM (hw.cpp), where its AX reads samples
  bool ax_load_coefs(const char* dir);               // dsp_coef.bin: the polyphase resampler's table

@@ -11,6 +11,9 @@
 #include <atomic>
 #include <cmath>
 
+void rl_frame(PPCContext& c);   // src/swbf3_rl.cpp: the RL bridge (docs/rlgym.md)
+void rl_install();
+
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang;
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
@@ -55,7 +58,8 @@ void script_main(std::string s) {
         {"LEFT", 0x0001}, {"RIGHT", 0x0002}, {"DOWN", 0x0004}, {"UP", 0x0008}, {"PLUS", 0x0010},
         {"2", 0x0100}, {"1", 0x0200}, {"B", 0x0400}, {"A", 0x0800}, {"MINUS", 0x1000},
         {"Z", 0x2000}, {"C", 0x4000}, {"HOME", 0x8000}};
-    auto t0 = std::chrono::steady_clock::now();
+    // on guest time (os_guest_seconds): the same walk in fast mode
+    auto until = [](double t) { while (os_guest_seconds() < t) std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
     size_t pos = 0;
     while (pos < s.size()) {
         size_t end = s.find(';', pos);
@@ -72,10 +76,10 @@ void script_main(std::string s) {
         uint32_t b = 0;
         for (char* tok = std::strtok(btn, "+"); tok; tok = std::strtok(nullptr, "+"))
             for (auto& n : names) if (!std::strcmp(tok, n.n)) b |= n.b;
-        std::this_thread::sleep_until(t0 + std::chrono::duration<double>(at));
+        until(at);
         rt_log("script: %.1f s: buttons %04X%s", at, b, ptr ? " + pointer" : "");
         video_inject(b, ptr, x, y);
-        std::this_thread::sleep_for(std::chrono::duration<double>(hold));
+        until(at + hold);
         video_inject(0, ptr, x, y);
     }
 }
@@ -204,7 +208,9 @@ void pad_main() {
 }
 
 void install() {
+    rl_install();
     o_poll = rt_override(0x80468248, "inputHW_PollControllers (+ PC motion pulses)", [](PPCContext& c) {
+        rl_frame(c);                     // once a frame on the game thread: the RL bridge
         // a pulse holds for kHold polls: about 100 ms, as long as a real flick reads
         static uint32_t age[32];
         uint32_t fresh = g_pulse.exchange(0);
@@ -277,6 +283,17 @@ void install() {
         }, std::string(e)).detach();
     if (const char* s = std::getenv("SWBF3_SCRIPT")) std::thread(script_main, std::string(s)).detach();
     else if (!std::getenv("SWBF3_NO_PAD")) std::thread(pad_main).detach();
+    // The frame-end wait (hwWaitGpuPosition, 803F2110) spins on the GP position, which the retrace
+    // callback moves, calling hwGpuHangCheck each time round: in fast mode (WIIKIT_FAST=1, docs/rlgym.md)
+    // that spin lets guest time jump to the next device event, as the idle loop does.
+    // (only while the wait is short: a wait that is not a frame end, say a level load's, keeps real
+    // time, so that skipping never trips the hang check's 0.5 s)
+    if (!std::getenv("SWBF3_GPWATCH"))
+        o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {
+            if (std::getenv("SWBF3_HANGLOG")) { static int n = 0; if (n++ % 500 == 0) rt_log("hang check: waited %f", c.f[1]); }
+            if (c.f[1] < 0.05) os_guest_spin_wait();
+            o_hang(c);
+        });
     if (std::getenv("SWBF3_GPWATCH")) {
         std::thread(gp_watch).detach();
         o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {
