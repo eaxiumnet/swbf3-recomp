@@ -715,6 +715,65 @@ index c544428..e2e8d05 100644
  // Load a DOL's text and data sections at their addresses and clear its bss.
  // Returns the entry point, or 0 on failure.
  uint32_t mem_load_dol(const char* path);
+diff --git a/runtime/os.cpp b/runtime/os.cpp
+index 0030031..bd09aa3 100644
+--- a/runtime/os.cpp
++++ b/runtime/os.cpp
+@@ -379,6 +379,54 @@ LONG WINAPI on_crash(EXCEPTION_POINTERS* ep) {
+         if (a >= base && a - base < (uint64_t(1) << 32))
+             rt_die("guest %s at %08X, outside guest memory",
+                    r->ExceptionInformation[0] ? "write" : "read", (uint32_t)(a - base));
++        // The host side: which instruction faulted (its offset in the image, for
++        // addr2line), from which guest code it was reached.
++        {
++            uintptr_t ip = (uintptr_t)r->ExceptionAddress;
++            HMODULE m = nullptr;
++            char mname[MAX_PATH] = "?";
++            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                                   (LPCWSTR)ip, &m))
++                GetModuleFileNameA(m, mname, sizeof mname);
++            const char* slash = std::strrchr(mname, '\\');
++            MEMORY_BASIC_INFORMATION mi = {};
++            uintptr_t alloc = 0; const char* state = "?", *prot = "?";
++            if (VirtualQuery((void*)a, &mi, sizeof mi)) {
++                alloc = (uintptr_t)mi.AllocationBase;
++                state = mi.State == MEM_COMMIT ? "commit" : mi.State == MEM_RESERVE ? "reserve" : mi.State == MEM_FREE ? "free" : "?";
++                prot = mi.Protect == PAGE_READWRITE ? "rw" : mi.Protect == PAGE_NOACCESS ? "noaccess"
++                     : mi.Protect & PAGE_GUARD ? "guard" : mi.Protect == PAGE_READONLY ? "r" : "?";
++            }
++            rt_log("wiikit: faulting host instruction %p (%s +%llX), %s", (void*)ip, slash ? slash + 1 : mname,
++                   (unsigned long long)(ip - (uintptr_t)m), r->ExceptionInformation[0] == 8 ? "execute" :
++                   r->ExceptionInformation[0] ? "write" : "read");
++            rt_log("wiikit: faulting address %p: %s %s, allocation %p (guest memory %p, this thread %s)",
++                   (void*)a, state, prot, (void*)alloc, (void*)g_mem, t_ppc ? "guest" : "host-only");
++            if (t_ppc) rt_backtrace(*t_ppc, stderr, 16);
++            else {   // a host thread: the call stack names it
++                CONTEXT c = *ep->ContextRecord;
++                for (int depth = 0; depth < 16; ++depth) {
++                    uintptr_t ip = (uintptr_t)c.Rip;
++                    HMODULE fm = nullptr;
++                    char fn[MAX_PATH] = "?";
++                    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                                           (LPCWSTR)ip, &fm))
++                        GetModuleFileNameA(fm, fn, sizeof fn);
++                    const char* fs = std::strrchr(fn, '\\');
++                    rt_log("wiikit:   host frame %d %s +%llX", depth, fs ? fs + 1 : fn,
++                           (unsigned long long)(ip - (uintptr_t)fm));
++                    DWORD64 image = 0;
++                    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ip, &image, nullptr);
++                    if (!f) break;
++                    MEMORY_BASIC_INFORMATION smi = {};
++                    if (!VirtualQuery((void*)c.Rsp, &smi, sizeof smi) || smi.State != MEM_COMMIT) break;
++                    void* handler_data = nullptr;
++                    DWORD64 frame = 0;
++                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ip, f, &c, &handler_data, &frame, nullptr);
++                    if (!c.Rip) break;
++                }
++            }
++        }
+         rt_die("host access violation at %p", (void*)a);
+     }
+     if (r->ExceptionCode == EXCEPTION_STACK_OVERFLOW) rt_die("host stack overflow");
 diff --git a/runtime/rt.h b/runtime/rt.h
 index daf73d5..bfe4591 100644
 --- a/runtime/rt.h

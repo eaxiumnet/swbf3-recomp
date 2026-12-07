@@ -549,10 +549,23 @@ void bind_textures() {
 void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces) {
     uint32_t n = 0;
     const uint8_t* vtx = pieces + 4;                           // the first vertex
+    // One draw has to stay inside one quarter of the vertex buffer: the
+    // fence below only ever moves on to the next quarter, never further, so a
+    // larger draw (a piece whose count is not the GX data's) would run off the
+    // persistent mapping and fault in the memcpy.  The walk stops at the first
+    // piece that cannot fit, before the next header is read.
+    constexpr uint32_t MAXV = (uint32_t)(VBO_QUARTER / sizeof(GVtx));
     for (uint32_t i = 0, k; i < npieces; ++i) {
         std::memcpy(&k, pieces + (size_t)n * sizeof(GVtx) + 4 * i, 4);
         n += k;
+        if (n > MAXV) {
+            static int big = 0;
+            if (big++ < 5)
+                rt_log("video: a draw of %u pieces does not fit the vertex buffer quarter (%u vertices): dropped", npieces, n);
+            return;
+        }
     }
+    if (!n) return;
     uint32_t cull = bp[0x00] >> 14 & 3;
     bool tri = prim < 0xA8;
     if (tri && cull == 3) return;

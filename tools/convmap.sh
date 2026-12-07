@@ -93,13 +93,15 @@ while [ "$attempt" -le "$ATTEMPTS" ]; do
     loaded=$(grep -a -c "bg/$MAP/" "$LOG")
     match=$(grep -a -c "Averages have been reset" "$LOG")
     crash=$(grep -a -c -E "guest read at|guest write at|host access violation|rt_die|PPCHalt" "$LOG")
+    # a host fault is a hiccup of this machine's side (see docs/fixes.md), not the map: counted apart
+    host=$(grep -a -c "host access violation" "$LOG")
     space=$(grep -a -c "space spawn vehicle has no template" "$LOG")
     team=$(grep -a -c "entity query from" "$LOG")
     route=$(grep -a -c "route chain at" "$LOG")
     fit=$(grep -a -c "count fitted" "$LOG")
     gpu=$(grep -a -c "Recovering from a GPU crash" "$LOG")
     frames=$(sed -n 's/^video: \([0-9][0-9]*\) frames.*/\1/p' "$LOG" | tail -1)
-    echo "convmap $MAP attempt $attempt: loads=$loaded match=$match crash=$crash space=$space team=$team route=$route fit=$fit gpu=$gpu frames=${frames:-0}: $LOG"
+    echo "convmap $MAP attempt $attempt: loads=$loaded match=$match crash=$crash host=$host space=$space team=$team route=$route fit=$fit gpu=$gpu frames=${frames:-0}: $LOG"
     { [ "$loaded" -gt 0 ] && [ "$match" -ge 2 ] && [ "$crash" -eq 0 ]; } && break
     attempt=$((attempt + 1))
 done

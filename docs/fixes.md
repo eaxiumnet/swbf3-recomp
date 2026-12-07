@@ -252,15 +252,34 @@ violation.  Logs:
 `run_xb/convmap_old_end1/log_1.txt`, `log_2.txt` and `build.log`.
 
 The table is from the fixes build `606c2ac` (09:25).  A `wiiboot` built from the merged branch
-(`0a7a13b`, with the wiikit local patch and the merged config) does **not** pass: bf1_end1 loads, the
-match starts (space 5), then at ~120 s it stops with `wiikit: host access violation at 0000000065850000`
-(`recomp_fixes/run_merge/convmap_bf1_end1/log_merged_default_config.txt`).  That binary used the fixes
-build's generated code, which predates the `8048ACA4` slot (the guard was inert).  Regenerating the
-code with the merged hook table and rebuilding did not change the outcome: the default config still
-host-violates at ~120 s (`0x65400000`).  With the fixes config the same binary runs 180 s cleanly
-(8,245 frames), and ART-only and scoreboard-only configs also pass 180 s.  The sound-page hook
-(`800D86E8`) and hook combinations are the remaining suspects.  The branch must not land on master
-until this is fixed; the table remains the fixes build's result.  Reproduce one map from this worktree:
+(`6494e41`, generated code with the new hook slots, merged config) passes bf1_end1 for 345 s too:
+17,168 frames, no fatal read or host violation
+(`recomp_fixes/run_merge/_bisect/accept345_fixed.txt`).
+
+Before that guard it stopped at ~120 s with `wiikit: host access violation`, five times in about
+twenty runs of bf1_end1 (roughly one run in four, so a single pass proves little).  It is **not** one
+of the four L1 hooks.  The first A/B was made with generated code that predates the new slots, so all four
+reported `no hook slot` and were inert, and the fixes lane's `config/overrides.txt` omits the four
+lines while an omitted override takes its default (on): those runs were all one configuration.
+With the four hooks explicitly `=off` the binary passes, and with them on it has since passed 180 s
+in eight consecutive runs (7,994 to 8,924 frames).
+
+The fault was in the OpenGL backend's `draw()` (`src/render/video_gl.cpp`).  A draw's pieces are
+copied into the persistent 64 MiB vertex-buffer mapping, whose four quarters are fenced in turn, but
+the draw's size was never checked against a quarter: a draw whose piece counts sum past the quarter
+ran off the mapping.  The crash report named it: `ucrtbase.dll` (the memcpy) called from the render
+thread's `draw()`, writing to a reserved page, with no guest context on the thread.  The Vulkan
+backend already dropped a draw that does not fit its ring quarter (`need > RING_Q`); GL now drops a
+draw whose pieces do not fit one quarter, and stops the piece walk at the first piece that cannot
+fit instead of reading on.  Such a draw overran the buffer before, so this is a bound, not a visual
+change.  A one-line `host=` count in the `convmap.sh` summary separates these host faults from guest
+reads.
+
+To make this class of fault visible next time, `patches/wiikit-local.patch` now prints before
+`rt_die`: the faulting host instruction (module and its offset), whether the access was a read, a
+write or an execute, the faulting address's region and allocation, whether the thread had a guest
+context, and then either the guest backtrace or the host call frames.  A frame is symbolized with
+`addr2line -e wiiboot.exe -f -C 0x<offset + 0x140000000>`.  Reproduce one map from this worktree:
 
 ```sh
 cd /c/Users/Support/Downloads/SWBF3_work/recomp_l4
@@ -272,11 +291,13 @@ XB_PACKS=/c/Users/Support/Downloads/SWBF3_mods/xbenjames \
 tools/convmap.sh bf1_end1 345 2
 ```
 
-All seven at once (export the same RUN/EXE/SYMBOLS/OVERRIDES/XB_PACKS first; one at a time
-internally, with a lock):
+All 30 maps of the pack in turn (export the same RUN/EXE/SYMBOLS/OVERRIDES/XB_PACKS first; one at a
+time internally, with a lock; a subset can be named after the two numbers, and the summary goes to
+`$RUN/convmap_summary.txt`):
 
 ```sh
-tools/convmap_all.sh 345 2
+tools/convmap_all.sh 345 2                    # all 30
+tools/convmap_all.sh 345 2 bf1_end1 bf2_mus1  # just these
 ```
 
 ## Bot-probe follow-ups
