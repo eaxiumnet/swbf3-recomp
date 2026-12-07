@@ -1,0 +1,13 @@
+[package]
+name = "dsp"
+description = "Nintendo DSP-ADPCM (.dsp) reader, writer, decoder and encoder for SWBF3 Wii audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "dsp"
+path = "src/main.rs"

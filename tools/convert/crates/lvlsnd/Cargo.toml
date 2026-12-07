@@ -1,0 +1,10 @@
+[package]
+name = "lvlsnd"
+description = "Extract SWBF / SWBF II sound banks and streams from munged .lvl files to named WAV files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zero = { path = "../zero" }
+dsp = { path = "../dsp" }
