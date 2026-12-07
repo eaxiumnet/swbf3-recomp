@@ -16,3 +16,14 @@ get Vulkan-Headers https://github.com/KhronosGroup/Vulkan-Headers v1.4.352
 # our NVRHI changes: the sampler LOD range and Vulkan logic ops (GX uses both)
 P=$(cd "$(dirname "$0")/.." && pwd)/patches/nvrhi-swbf3.patch
 git -C "$DEPS/nvrhi" apply --reverse --check "$P" 2>/dev/null || git -C "$DEPS/nvrhi" apply "$P"
+# AMD FidelityFX SDK 2.4.0 (FSR 2/3/4 upscalers, R3): only the ffx API headers (MIT) and the two signed
+# Vulkan DLLs, which AMD's licence lets us redistribute in binary form (Kits/FidelityFX/docs/license.md).
+# Sparse, without the samples (the full tree is about 1 GB)
+F=$DEPS/FidelityFX-SDK
+[ -d "$F/.git" ] || git clone -q --filter=blob:none --no-checkout https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK "$F"
+# (MSYS_NO_PATHCONV: Git for Windows' shell would turn the leading slashes into paths)
+(cd "$F" && MSYS_NO_PATHCONV=1 git sparse-checkout set --no-cone /Kits/FidelityFX/api/include/ /Kits/FidelityFX/upscalers/include/ \
+    /Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll /Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll \
+    /Kits/FidelityFX/docs/license.md /3rdpartynotice.md)
+git -C "$F" checkout -q 7539ae8b6568ad29ed78a753404351daf3b5cca7   # v2.4.0
+echo "FidelityFX-SDK $(git -C "$F" rev-parse HEAD)"

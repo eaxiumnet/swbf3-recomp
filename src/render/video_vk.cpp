@@ -23,6 +23,11 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/Public/ResourceLimits.h>
 #include <SPIRV/GlslangToSpv.h>
+#ifdef SWBF3_FFX
+#include <ffx_api.h>
+#include <vk/ffx_api_vk.h>
+#include <ffx_upscale.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -43,7 +48,7 @@ constexpr int EFB_W = 640, EFB_H = 528;
 int S = 1;
 SDL_Window* win = nullptr;
 
-uint32_t bp[0x100], xf[0x1058];
+uint32_t bp[0x100], xf[XF_HOST_END];          // XF and the host words a port injects (video.h)
 bool xf_dirty = true;
 int32_t tev_reg[4][4], tev_konst[4][4];
 VideoStats cnt;
@@ -76,12 +81,28 @@ struct Swap {
 nvrhi::EventQueryHandle frame_done[2];
 
 // ---- resources ----------------------------------------------------------------------------------
-// efb_col is what copies read (the multisampled colour resolved into it when --msaa > 1); efb_draw
-// and efb_dep are what draws go to
-nvrhi::TextureHandle efb_col, efb_draw, efb_dep;
+// The EFB as targets. col is what copies read (the multisampled colour resolved into it when
+// --msaa > 1); draw and dep are what draws go to. out_t is at the output scale S; with an upscaler
+// (R3, docs/renderer_plan.md section 3) scene_t holds the 3D scene at the render scale, with its
+// motion vectors, until the upscaler takes it to out_t, where the HUD is drawn. T is the target drawn
+// into now, SC its scale (EFB pixels to target pixels; fractional for the scene).
+struct Target {
+    nvrhi::TextureHandle col, draw, dep, mv;
+    nvrhi::FramebufferHandle fb, mv_fb;
+    nvrhi::BindingSetHandle copy_set;
+    float s = 1;
+    int w = 0, h = 0;
+};
+Target out_t, scene_t;
+Target* T = &out_t;
+float SC = 1;
+int px(int v) { return (int)std::lround((float)v * SC); }
+void upscale_setup();
+void upscale_shaders();
+void scene_copy_hook(bool xfb);
+void scene_draw_hook(float wd, float ht, float vx, float vy, int sw, int sh);
 int msaa = 1;
 bool efb_resolved = true;
-nvrhi::FramebufferHandle efb_fb;
 nvrhi::BufferHandle ring, quad_ibo;
 uint8_t* ring_ptr = nullptr;
 vk::DeviceMemory ring_mem;
@@ -137,7 +158,7 @@ void replace(std::string& s, const std::string& a, const std::string& b) {
 }
 
 // bumped whenever vk_vs/vk_fs change what they write: SPIR-V cached by an older rewrite is not used
-constexpr const char* VK_REWRITE = "vk-rewrite-2";
+constexpr const char* VK_REWRITE = "vk-rewrite-3";
 const char* PC_BLOCK = "layout(push_constant) uniform PC { uint xf_base; uint ps_index; } pc;\n";
 
 // gxshader.cpp's GLSL for GL to Vulkan GLSL
@@ -147,7 +168,9 @@ void vk_vs(std::string& s) {
                 "uint XU(uint a) { return ring[pc.xf_base + (a >> 2)][a & 3u]; }");
     replace(s, "out vec4 v_col0;\nout vec4 v_col1;\nout vec3 v_tc[8];",
             "layout(location = 0) out vec4 v_col0;\nlayout(location = 1) out vec4 v_col1;\nlayout(location = 2) out vec3 v_tc[8];");
-    replace(s, "    gl_Position = clip;", "    gl_Position = clip;\n    gl_PointSize = 1.0;");
+    // R3: the upscaler's jitter on perspective draws (host XF words 0x1070/1, EFB pixels; 0 when not upscaling)
+    replace(s, "    gl_Position = clip;", "    gl_Position = clip;\n    gl_PointSize = 1.0;\n"
+               "    if (XU(0x1026u) == 0u) gl_Position.xy += vec2(X(0x1070u) / abs(X(0x101Au)), X(0x1071u) / abs(X(0x101Bu))) * clip.w;");
 }
 void vk_fs(std::string& s) {
     size_t a = s.find("layout(std140, binding = 1) uniform PS {");
@@ -496,15 +519,14 @@ nvrhi::GraphicsPipelineHandle util_pipe(int kind, nvrhi::IFramebuffer* fb, uint3
     return p;
 }
 
-nvrhi::BindingSetHandle copy_set() {
-    static nvrhi::BindingSetHandle s;
-    if (!s) {
+nvrhi::BindingSetHandle copy_set(Target& t = *T) {
+    if (!t.copy_set) {
         nvrhi::BindingSetDesc d;
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(0, efb_col)).addItem(nvrhi::BindingSetItem::Texture_SRV(1, efb_dep))
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(0, t.col)).addItem(nvrhi::BindingSetItem::Texture_SRV(1, t.dep))
             .addItem(nvrhi::BindingSetItem::Sampler(0, point_sampler)).addItem(nvrhi::BindingSetItem::PushConstants(0, 32));
-        s = dev->createBindingSet(d, copy_layout);
+        t.copy_set = dev->createBindingSet(d, copy_layout);
     }
-    return s;
+    return t.copy_set;
 }
 
 // the EFB copy shader into fb (a target of tw x th), from (x, y) at scale
@@ -527,9 +549,9 @@ void efb_clear(int x, int y, int w, int h) {
     last_draw_set = nullptr;
     uint32_t mask = (cu ? 7u : 0u) | ((au || !has_alpha) ? 8u : 0u) | (zu ? 16u : 0u);
     nvrhi::GraphicsState st;
-    st.setPipeline(util_pipe(1, efb_fb, mask)).setFramebuffer(efb_fb).addBindingSet(copy_set());
-    st.viewport.addViewport(nvrhi::Viewport((float)(EFB_W * S), (float)(EFB_H * S)));
-    st.viewport.addScissorRect(nvrhi::Rect(x * S, (x + w) * S, y * S, (y + h) * S));
+    st.setPipeline(util_pipe(1, T->fb, mask)).setFramebuffer(T->fb).addBindingSet(copy_set());
+    st.viewport.addViewport(nvrhi::Viewport((float)T->w, (float)T->h));
+    st.viewport.addScissorRect(nvrhi::Rect(px(x), px(x + w), px(y), px(y + h)));
     cl->setGraphicsState(st);
     float a = (bp[0x4F] >> 8 & 255) / 255.0f, r = (bp[0x4F] & 255) / 255.0f;
     float g = (bp[0x50] >> 8 & 255) / 255.0f, b = (bp[0x50] & 255) / 255.0f;
@@ -539,16 +561,17 @@ void efb_clear(int x, int y, int w, int h) {
     efb_resolved = false;
 }
 
-// the multisampled EFB into efb_col, once per run of draws, before anything reads it
+// the multisampled EFB into T->col, once per run of draws, before anything reads it
 void efb_resolve() {
     if (msaa > 1 && !efb_resolved) {
-        cl->resolveTexture(efb_col, nvrhi::AllSubresources, efb_draw, nvrhi::AllSubresources);
+        cl->resolveTexture(T->col, nvrhi::AllSubresources, T->draw, nvrhi::AllSubresources);
         last_draw_set = nullptr;
     }
     efb_resolved = true;
 }
 
 void efb_copy(uint32_t v) {
+    scene_copy_hook(v >> 14 & 1);
     efb_resolve();
     last_draw_set = nullptr;
     int x = (int)(bp[0x49] & 0x3FF), y = (int)(bp[0x49] >> 10 & 0x3FF);
@@ -556,11 +579,11 @@ void efb_copy(uint32_t v) {
     uint32_t dest = (bp[0x4B] & 0xFFFFFF) << 5;
     if (v >> 14 & 1) {                                            // to the XFB
         Tex& t = xfbs[dest];
-        ensure_tex(t, w * S, h * S, 1, false, "xfb");
-        int cw = std::min(w * S, EFB_W * S - x * S), ch = std::min(h * S, EFB_H * S - y * S);
+        ensure_tex(t, px(w), px(h), 1, false, "xfb");
+        int cw = std::min(px(w), T->w - px(x)), ch = std::min(px(h), T->h - px(y));
         if (cw > 0 && ch > 0)
-            cl->copyTexture(t.t, nvrhi::TextureSlice().setWidth(cw).setHeight(ch), efb_col,
-                            nvrhi::TextureSlice().setOrigin(x * S, y * S).setWidth(cw).setHeight(ch));
+            cl->copyTexture(t.t, nvrhi::TextureSlice().setWidth(cw).setHeight(ch), T->col,
+                            nvrhi::TextureSlice().setOrigin(px(x), px(y)).setWidth(cw).setHeight(ch));
         last_xfb = dest;
         ++cnt.frames;
     } else {                                                      // to a texture
@@ -568,8 +591,8 @@ void efb_copy(uint32_t v) {
         int tw = half ? (w + 1) / 2 : w, th = half ? (h + 1) / 2 : h;
         uint32_t tpf = v >> 3 & 15, fmt = tpf / 2 + (tpf & 1) * 8;
         Tex& t = efb_copies[dest];
-        ensure_tex(t, tw * S, th * S, 1, true, "efb copy");
-        copy_pass(fb_for(t), tw * S, th * S, x * S, y * S, half, (int)fmt, (bp[0x43] & 7) == 3, (int)(v >> 15 & 1),
+        ensure_tex(t, px(tw), px(th), 1, true, "efb copy");
+        copy_pass(fb_for(t), px(tw), px(th), px(x), px(y), half, (int)fmt, (bp[0x43] & 7) == 3, (int)(v >> 15 & 1),
                   (bp[0x43] & 7) == 1);
     }
     if (v >> 11 & 1) efb_clear(x, y, w, h);
@@ -641,7 +664,7 @@ nvrhi::GraphicsPipelineHandle draw_pipe(Prog* p, uint8_t prim, bool tri, uint32_
             logic_op_told = true;
         }
     }
-    nvrhi::GraphicsPipelineHandle pp = dev->createGraphicsPipeline(d, efb_fb);
+    nvrhi::GraphicsPipelineHandle pp = dev->createGraphicsPipeline(d, T->fb);
     pipelines.emplace(k, pp);
     return pp;
 }
@@ -661,11 +684,14 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
 
     int offx = s10(bp[0x59]) * 2, offy = s10(bp[0x59] >> 10) * 2;
     float wd = std::fabs(fx(0x101A)), ht = std::fabs(fx(0x101B));
-    float vx = (fx(0x101D) - wd - (float)offx) * (float)S, vy = (fx(0x101E) - ht - (float)offy) * (float)S;
+    float vx = 0, vy = 0;
     int sx0 = (int)(bp[0x20] >> 12 & 0x7FF) - offx, sy0 = (int)(bp[0x20] & 0x7FF) - offy;
     int sx1 = (int)(bp[0x21] >> 12 & 0x7FF) - offx + 1, sy1 = (int)(bp[0x21] & 0x7FF) - offy + 1;
     sx0 = std::max(sx0, 0); sy0 = std::max(sy0, 0); sx1 = std::min(sx1, EFB_W); sy1 = std::min(sy1, EFB_H);
     if (sx1 <= sx0 || sy1 <= sy0) return;
+    scene_draw_hook(wd, ht, fx(0x101D) - wd - (float)offx, fx(0x101E) - ht - (float)offy, sx1 - sx0, sy1 - sy0);
+    vx = (fx(0x101D) - wd - (float)offx) * SC;
+    vy = (fx(0x101E) - ht - (float)offy) * SC;
 
     // the ring: XF and fragment uniforms when changed, then the vertices
     size_t bytes = (size_t)n * sizeof(GVtx);
@@ -679,7 +705,9 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
         xf_dirty = false;
     }
     PSUniforms u;
-    fill_ps_uniforms(bp, xf, tev_reg, tev_konst, S, u);
+    fill_ps_uniforms(bp, xf, tev_reg, tev_konst, 1, u);
+    u.fogf[2] *= SC;                          // the fog's range: x / scale - centre, over half the width; at any scale
+    u.fogf[3] *= SC;
     if (!ps_valid || std::memcmp(&u, &ps_last, sizeof u)) {
         size_t o = ring_alloc(sizeof u, sizeof u);
         std::memcpy(ring_ptr + o, &u, sizeof u);
@@ -702,9 +730,9 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
 
     nvrhi::GraphicsState st;
     nvrhi::IBindingSet* set = draw_set();
-    st.setPipeline(draw_pipe(p, prim, tri, cull)).setFramebuffer(efb_fb).addBindingSet(set);
-    st.viewport.addViewport(nvrhi::Viewport(vx, vx + 2 * wd * (float)S, vy + 2 * ht * (float)S, vy, 0.0f, 1.0f));
-    st.viewport.addScissorRect(nvrhi::Rect(sx0 * S, sx1 * S, sy0 * S, sy1 * S));
+    st.setPipeline(draw_pipe(p, prim, tri, cull)).setFramebuffer(T->fb).addBindingSet(set);
+    st.viewport.addViewport(nvrhi::Viewport(vx, vx + 2 * wd * SC, vy + 2 * ht * SC, vy, 0.0f, 1.0f));
+    st.viewport.addScissorRect(nvrhi::Rect(px(sx0), px(sx1), px(sy0), px(sy1)));
     st.addVertexBuffer(nvrhi::VertexBufferBinding().setBuffer(ring).setSlot(0));
     bool quads = prim == 0x80 || prim == 0x88;
     if (quads) st.setIndexBuffer(nvrhi::IndexBufferBinding().setBuffer(quad_ibo).setFormat(nvrhi::Format::R32_UINT));
@@ -738,7 +766,7 @@ void exec(const std::vector<uint8_t>& data) {
         case VC_BP: bp_set(rd<uint32_t>(p)); break;
         case VC_XF: {
             uint16_t a = rd<uint16_t>(p), n = rd<uint16_t>(p);
-            if (a + n > 0x1000 && std::memcmp(&xf[a], p, 4u * n)) prog_dirty = true;
+            if (a + n > 0x1000 && a < XF_GX_END && std::memcmp(&xf[a], p, 4u * n)) prog_dirty = true;
             std::memcpy(&xf[a], p, 4u * n);
             p += 4u * n;
             xf_dirty = true;
@@ -779,6 +807,541 @@ void exec(const std::vector<uint8_t>& data) {
     }
 }
 
+// ---- R3: the scene at its own scale, camera motion vectors, the upscaler -------------------------
+// docs/renderer_plan.md section 3. With --upscale the frame is drawn in three parts:
+//   out:   everything before the 3D scene (shadow maps, their copies) on out_t, at the output scale
+//   scene: from the first perspective draw over (nearly) the whole picture, on scene_t at the render
+//          scale, jittered; EFB copies in it are taken from scene_t
+//   done:  from the scene's end on out_t: the upscaler's output, then the post effects and the HUD
+// The scene ends at the XFB copy, or earlier at an event (an EFB copy to a texture, or an ortho draw):
+// the first after as many events as the last frame's scene had before its last perspective draw. So
+// the bloom chain's first copy or a menu's first 2D draw after its 3D background ends it, while a copy
+// or a 2D draw that perspective draws still follow (a refraction buffer, a full-screen tint) does not.
+// A frame without a scene stays on out_t throughout (menus without 3D).
+enum class Up { off, linear, fsr };
+Up upscaler = Up::off;
+float scene_scale = 1;
+enum class Phase { out, scene, done };
+Phase phase = Phase::out;
+int scene_events = 0, last_persp_event = 0, scene_cut = 0;
+// the scene's camera: projection (XF 0x1020..0x1025), viewport (scene pixels, signed half sizes),
+// depth mapping, view (XF_HOST_VIEW, which the port puts into the FIFO); and the last frame's
+struct SceneCam { float p[6]; float vx, vy, wd, ht, zfar, zrange; float view[12]; bool view_ok; };
+SceneCam cam, cam_prev;
+bool cam_prev_ok = false;
+int scene_vw = EFB_W, scene_vh = EFB_H;               // the scene's viewport (EFB pixels): the upscaler's sizes
+float jit_x = 0, jit_y = 0;                           // this frame's jitter, scene pixels
+uint32_t jit_index = 0;
+int jit_phases = 8;
+uint64_t scene_count = 0;
+nvrhi::ShaderHandle blit_fs, mv_fs;
+nvrhi::BindingLayoutHandle blit_layout, mv_layout;
+std::unordered_map<uint64_t, nvrhi::GraphicsPipelineHandle> r3_pipes;
+std::chrono::steady_clock::time_point last_scene_time;
+
+const char* BLIT_FS = R"(#version 450
+layout(set = 0, binding = 0) uniform texture2D col_t;
+layout(set = 0, binding = 1) uniform texture2D dep_t;
+layout(set = 0, binding = 16) uniform sampler pt;
+layout(set = 0, binding = 17) uniform sampler ln;
+layout(push_constant) uniform PC { vec4 k; } pc;     // source pixels per target pixel (x, y)
+layout(location = 0) out vec4 o;
+void main() {
+    vec2 sp = gl_FragCoord.xy * pc.k.xy;
+    o = texture(sampler2D(col_t, ln), sp / vec2(textureSize(sampler2D(col_t, ln), 0)));
+    ivec2 ds = textureSize(sampler2D(dep_t, pt), 0) - 1;
+    gl_FragDepth = texelFetch(sampler2D(dep_t, pt), min(ivec2(sp), ds), 0).r;
+}
+)";
+
+// Camera motion: each pixel's depth back to the eye space of this frame's camera, through the last
+// frame's view (rel = V_prev V_cur^-1) and projection, to where it was; in scene pixels, from the
+// unjittered position (what the upscaler takes: previous = current + mv). Far pixels (the clear's
+// depth: sky) move with the rotation only.
+const char* MV_FS = R"(#version 450
+layout(set = 0, binding = 1) uniform texture2D dep_t;
+layout(set = 0, binding = 16) uniform sampler pt;
+layout(push_constant) uniform PC { vec4 cur; vec4 pz; vec4 prev; vec4 vp; vec4 zj; vec4 r0; vec4 r1; vec4 r2; } pc;
+layout(location = 0) out vec2 o;
+void main() {
+    vec2 pu = gl_FragCoord.xy - pc.zj.zw;
+    float d = texelFetch(sampler2D(dep_t, pt), ivec2(gl_FragCoord.xy), 0).r;
+    vec2 sg = sign(pc.vp.zw);
+    vec2 n = ((pu - pc.vp.xy) / abs(pc.vp.zw) - 1.0) * sg;
+    vec4 e;
+    if (d >= 0.9999999) {
+        e = vec4((n.x + pc.cur.y) / pc.cur.x, (n.y + pc.cur.w) / pc.cur.z, -1.0, 0.0);
+    } else {
+        float zn = (d - pc.zj.x) / pc.zj.y;
+        float ze = -pc.pz.y / (zn + pc.pz.x);
+        e = vec4(-ze * (n.x + pc.cur.y) / pc.cur.x, -ze * (n.y + pc.cur.w) / pc.cur.z, ze, 1.0);
+    }
+    vec3 q = vec3(dot(pc.r0, e), dot(pc.r1, e), dot(pc.r2, e));
+    float w = -q.z;
+    if (w <= 1e-6) { o = vec2(0.0); return; }
+    vec2 m = vec2((pc.prev.x * q.x + pc.prev.y * q.z) / w, (pc.prev.z * q.y + pc.prev.w * q.z) / w) * sg;
+    o = pc.vp.xy + (m + 1.0) * abs(pc.vp.zw) - pu;
+}
+)";
+
+// kind 0: blit (colour mask in extra, depth always written); kind 1: motion vectors
+nvrhi::GraphicsPipelineHandle r3_pipe(int kind, nvrhi::IFramebuffer* fb, uint32_t extra) {
+    uint64_t k = (uint64_t)kind << 56 | (uint64_t)(uint32_t)fb->getFramebufferInfo().colorFormats[0] << 32 | extra;
+    if (auto it = r3_pipes.find(k); it != r3_pipes.end()) return it->second;
+    nvrhi::GraphicsPipelineDesc d;
+    d.renderState.rasterState.setCullNone().setScissorEnable(false).setDepthClipEnable(true);
+    if (kind == 0) {
+        d.setVertexShader(fs_vs).setPixelShader(blit_fs).addBindingLayout(blit_layout);
+        d.renderState.blendState.targets[0].setColorWriteMask((nvrhi::ColorMask)(extra & 15));
+        d.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(true).setDepthFunc(nvrhi::ComparisonFunc::Always);
+    } else {
+        d.setVertexShader(fs_vs).setPixelShader(mv_fs).addBindingLayout(mv_layout);
+        d.renderState.depthStencilState.setDepthTestEnable(false).setDepthWriteEnable(false);
+    }
+    nvrhi::GraphicsPipelineHandle p = dev->createGraphicsPipeline(d, fb);
+    r3_pipes.emplace(k, p);
+    return p;
+}
+
+// src's colour (bilinear) and depth (nearest) over all of dst; colour only where mask says
+void blit(Target& src, Target& dst, uint32_t mask) {
+    static std::unordered_map<nvrhi::ITexture*, nvrhi::BindingSetHandle> bsets;
+    nvrhi::BindingSetHandle& set = bsets[src.col.Get()];
+    if (!set) {
+        nvrhi::BindingSetDesc d;
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(0, src.col)).addItem(nvrhi::BindingSetItem::Texture_SRV(1, src.dep))
+            .addItem(nvrhi::BindingSetItem::Sampler(0, point_sampler)).addItem(nvrhi::BindingSetItem::Sampler(1, linear_sampler))
+            .addItem(nvrhi::BindingSetItem::PushConstants(0, 16));
+        set = dev->createBindingSet(d, blit_layout);
+    }
+    last_draw_set = nullptr;
+    nvrhi::GraphicsState st;
+    st.setPipeline(r3_pipe(0, dst.fb, mask)).setFramebuffer(dst.fb).addBindingSet(set);
+    st.viewport.addViewportAndScissorRect(nvrhi::Viewport((float)dst.w, (float)dst.h));
+    cl->setGraphicsState(st);
+    float k[4] = {(float)src.w / (float)dst.w, (float)src.h / (float)dst.h, 0, 0};
+    cl->setPushConstants(k, sizeof k);
+    cl->draw(nvrhi::DrawArguments().setVertexCount(3));
+}
+
+// 3x4 affine: out = a * b^-1
+void rel_view(const float* a, const float* b, double* out) {
+    double r[3][3], t[3];
+    for (int i = 0; i < 3; ++i) { for (int j = 0; j < 3; ++j) r[i][j] = b[i * 4 + j]; t[i] = b[i * 4 + 3]; }
+    double det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) +
+                 r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+    if (std::fabs(det) < 1e-12) det = 1e-12;
+    double inv[3][4];
+    inv[0][0] = (r[1][1] * r[2][2] - r[1][2] * r[2][1]) / det; inv[0][1] = (r[0][2] * r[2][1] - r[0][1] * r[2][2]) / det;
+    inv[0][2] = (r[0][1] * r[1][2] - r[0][2] * r[1][1]) / det; inv[1][0] = (r[1][2] * r[2][0] - r[1][0] * r[2][2]) / det;
+    inv[1][1] = (r[0][0] * r[2][2] - r[0][2] * r[2][0]) / det; inv[1][2] = (r[0][2] * r[1][0] - r[0][0] * r[1][2]) / det;
+    inv[2][0] = (r[1][0] * r[2][1] - r[1][1] * r[2][0]) / det; inv[2][1] = (r[0][1] * r[2][0] - r[0][0] * r[2][1]) / det;
+    inv[2][2] = (r[0][0] * r[1][1] - r[0][1] * r[1][0]) / det;
+    for (int i = 0; i < 3; ++i) inv[i][3] = -(inv[i][0] * t[0] + inv[i][1] * t[1] + inv[i][2] * t[2]);
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 4; ++j)
+            out[i * 4 + j] = a[i * 4 + 0] * inv[0][j] + a[i * 4 + 1] * inv[1][j] + a[i * 4 + 2] * inv[2][j] + (j == 3 ? a[i * 4 + 3] : 0.0);
+}
+
+bool camera_jumped(const double* rel) {                 // a cut or a respawn: no history
+    double tr = std::sqrt(rel[3] * rel[3] + rel[7] * rel[7] + rel[11] * rel[11]);
+    return tr > 50.0 || rel[0] + rel[5] + rel[10] < 2.0;  // over 50 units, or a turn of over 60 degrees
+}
+
+void mv_pass(const double* rel, bool have_prev) {
+    static nvrhi::BindingSetHandle set;
+    static nvrhi::FramebufferHandle fb;
+    if (!set) {
+        nvrhi::BindingSetDesc d;
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(1, scene_t.dep)).addItem(nvrhi::BindingSetItem::Sampler(0, point_sampler))
+            .addItem(nvrhi::BindingSetItem::PushConstants(0, 128));
+        set = dev->createBindingSet(d, mv_layout);
+        fb = dev->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(scene_t.mv));
+    }
+    last_draw_set = nullptr;
+    if (!have_prev) {
+        cl->clearTextureFloat(scene_t.mv, nvrhi::AllSubresources, nvrhi::Color(0));
+        return;
+    }
+    nvrhi::GraphicsState st;
+    st.setPipeline(r3_pipe(1, fb, 0)).setFramebuffer(fb).addBindingSet(set);
+    st.viewport.addViewportAndScissorRect(nvrhi::Viewport((float)scene_t.w, (float)scene_t.h));
+    cl->setGraphicsState(st);
+    const SceneCam& c = cam;
+    const SceneCam& q = cam_prev;
+    float pcd[32] = {c.p[0], c.p[1], c.p[2], c.p[3], c.p[4], c.p[5], q.p[4], q.p[5], q.p[0], q.p[1], q.p[2], q.p[3],
+                     c.vx, c.vy, c.wd, c.ht, c.zfar, c.zrange, jit_x, jit_y};
+    for (int i = 0; i < 12; ++i) pcd[20 + i] = (float)rel[i];
+    cl->setPushConstants(pcd, sizeof pcd);
+    cl->draw(nvrhi::DrawArguments().setVertexCount(3));
+}
+
+#ifdef SWBF3_FFX
+// AMD FSR through the FidelityFX SDK's ffx API (amd_fidelityfx_loader_vk.dll, which loads the signed
+// amd_fidelityfx_upscaler_vk.dll next to it), on our own VkDevice and command buffer
+namespace fsr {
+SDL_SharedObject* lib = nullptr;
+PfnFfxCreateContext Create;
+PfnFfxQuery Query;
+PfnFfxDispatch Dispatch;
+ffxContext ctx = nullptr;
+std::string version;
+
+void message(uint32_t type, const wchar_t* m) {
+    std::string s;
+    for (; *m; ++m) s += (char)(*m < 128 ? *m : '?');
+    static int n = 0;
+    if (n++ < 50) rt_log("fsr: %s: %s", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", s.c_str());
+}
+
+bool init(const std::string& want, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh) {
+    lib = SDL_LoadObject("amd_fidelityfx_loader_vk.dll");
+    if (!lib) { rt_log("fsr: amd_fidelityfx_loader_vk.dll not found (tools/get_render_deps.sh): %s", SDL_GetError()); return false; }
+    Create = (PfnFfxCreateContext)SDL_LoadFunction(lib, "ffxCreateContext");
+    Query = (PfnFfxQuery)SDL_LoadFunction(lib, "ffxQuery");
+    Dispatch = (PfnFfxDispatch)SDL_LoadFunction(lib, "ffxDispatch");
+    if (!Create || !Query || !Dispatch) { rt_log("fsr: the loader DLL lacks the ffx API"); return false; }
+    VkDeviceContext dc{vdev, gpu, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr};
+    // the upscaler versions the DLL has; --upscale fsr2/fsr3/fsr4 picks the first of that major number
+    uint64_t n = 0;
+    ffxQueryDescGetVersions q{};
+    q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+    q.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    q.device = &dc;
+    q.outputCount = &n;
+    Query(nullptr, &q.header);
+    std::vector<uint64_t> ids(n);
+    std::vector<const char*> names(n);
+    q.versionIds = ids.data();
+    q.versionNames = names.data();
+    if (n) Query(nullptr, &q.header);
+    std::string list;
+    int pick = -1;
+    char major = want.size() == 4 ? want[3] : 0;          // fsr2 -> '2'
+    for (uint64_t i = 0; i < n; ++i) {
+        const char* nm = names[i] ? names[i] : "?";
+        list += std::string(i ? ", " : "") + nm;
+        const char* d = nm + std::strcspn(nm, "0123456789");
+        if (pick < 0 && major && *d == major) pick = (int)i;
+    }
+    rt_log("fsr: upscaler versions in the DLL: %s", list.c_str());
+    if (major && pick < 0) rt_log("fsr: no %s in the DLL: its default", want.c_str());
+
+    ffxCreateBackendVKDesc be{};
+    be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+    be.deviceContext = dc;
+    ffxCreateContextDescUpscaleVersion ver{};
+    ver.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+    ver.version = FFX_UPSCALER_VERSION;
+    ffxOverrideVersion ov{};
+    ov.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+    ffxCreateContextDescUpscale cd{};
+    cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    cd.flags = FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE | (std::getenv("SWBF3_FSR_DEBUG") ? FFX_UPSCALE_ENABLE_DEBUG_CHECKING : 0u) |
+               (std::getenv("SWBF3_FSR_DEBUG_VIEW") ? FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION : 0u);
+    cd.maxRenderSize = {rw, rh};
+    cd.maxUpscaleSize = {ow, oh};
+    cd.fpMessage = message;
+    cd.header.pNext = &be.header;
+    be.header.pNext = &ver.header;
+    if (pick >= 0) { ov.versionId = ids[pick]; ver.header.pNext = &ov.header; }
+    ffxReturnCode_t r = Create(&ctx, &cd.header, nullptr);
+    if (r != FFX_API_RETURN_OK) { rt_log("fsr: context creation failed (%u)", r); ctx = nullptr; return false; }
+    ffxQueryGetProviderVersion pv{};
+    pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+    Query(&ctx, &pv.header);
+    version = pv.versionName ? pv.versionName : "?";
+    rt_log("fsr: %s, up to %u x %u to %u x %u", version.c_str(), rw, rh, ow, oh);
+    return true;
+}
+
+void jitter(uint32_t index, uint32_t rw, uint32_t ow, float& x, float& y, int& phases) {
+    ffxQueryDescUpscaleGetJitterPhaseCount pc{};
+    pc.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT;
+    pc.renderWidth = rw;
+    pc.displayWidth = ow;
+    pc.pOutPhaseCount = &phases;
+    ffxReturnCode_t r1 = Query(&ctx, &pc.header);
+    if (phases <= 0) phases = 8;
+    ffxQueryDescUpscaleGetJitterOffset jo{};
+    jo.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET;
+    jo.index = (int32_t)(index % (uint32_t)phases);
+    jo.phaseCount = phases;
+    jo.pOutX = &x;
+    jo.pOutY = &y;
+    ffxReturnCode_t r2 = Query(&ctx, &jo.header);
+    static int told = 0;
+    if (told++ < 3) rt_log("fsr: jitter query %u %u: %d phases, %f %f", r1, r2, phases, x, y);
+}
+
+FfxApiResource res(nvrhi::ITexture* t, uint32_t usage, uint32_t state) {
+    const nvrhi::TextureDesc& d = t->getDesc();
+    FfxApiResourceDescription rd{};
+    rd.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
+    rd.format = d.format == nvrhi::Format::D32 ? FFX_API_SURFACE_FORMAT_R32_FLOAT
+              : d.format == nvrhi::Format::RG16_FLOAT ? FFX_API_SURFACE_FORMAT_R16G16_FLOAT : FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    rd.width = d.width;
+    rd.height = d.height;
+    rd.depth = 1;
+    rd.mipCount = 1;
+    rd.usage = usage;
+    return ffxApiGetResourceVK((void*)(VkImage)t->getNativeObject(nvrhi::ObjectTypes::VK_Image).pointer, rd, state);
+}
+
+bool dispatch(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, bool reset, float ms) {
+    cl->clearState();
+    cl->setTextureState(scene_t.col, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+    cl->setTextureState(scene_t.dep, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+    cl->setTextureState(scene_t.mv, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+    cl->setTextureState(out_t.col, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    cl->commitBarriers();
+    ffxDispatchDescUpscale d{};
+    d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+    d.commandList = (void*)(VkCommandBuffer)cl->getNativeObject(nvrhi::ObjectTypes::VK_CommandBuffer).pointer;
+    d.color = res(scene_t.col, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    d.depth = res(scene_t.dep, FFX_API_RESOURCE_USAGE_DEPTHTARGET, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    d.motionVectors = res(scene_t.mv, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    d.output = res(out_t.col, FFX_API_RESOURCE_USAGE_UAV, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+    d.jitterOffset = {jit_x, jit_y};
+    d.motionVectorScale = {1.0f, 1.0f};
+    d.renderSize = {rw, rh};
+    d.upscaleSize = {ow, oh};
+    static float sharp = std::getenv("SWBF3_FSR_SHARPNESS") ? (float)std::atof(std::getenv("SWBF3_FSR_SHARPNESS")) : 0.0f;
+    d.enableSharpening = sharp > 0;
+    d.sharpness = sharp;
+    d.frameTimeDelta = ms;
+    d.preExposure = 1.0f;
+    d.reset = reset;
+    float p4 = cam.p[4], p5 = cam.p[5];
+    d.cameraNear = std::fabs(p5 / (p4 - 1.0f));
+    d.cameraFar = std::fabs(p4) > 1e-9f ? std::fabs(p5 / p4) : 1e6f;
+    d.cameraFovAngleVertical = 2.0f * std::atan(1.0f / std::max(std::fabs(cam.p[2]), 1e-6f));
+    d.viewSpaceToMetersFactor = 1.0f;
+    d.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
+    if (std::getenv("SWBF3_FSR_DEBUG_VIEW")) d.flags |= FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW;
+    ffxReturnCode_t r = Dispatch(&ctx, &d.header);
+    cl->clearState();
+    if (r != FFX_API_RETURN_OK) {
+        static int told = 0;
+        if (told++ < 5) rt_log("fsr: dispatch failed (%u)", r);
+        return false;
+    }
+    return true;
+}
+}  // namespace fsr
+#endif
+
+void upscale_setup() {
+    std::string u = opt.upscale;
+    if (u.empty() || u == "off" || u == "none") return;
+    if (u == "linear") upscaler = Up::linear;
+    else if (u == "fsr" || u == "fsr2" || u == "fsr3" || u == "fsr4") upscaler = Up::fsr;
+    else rt_die("video: --upscale is off, linear, fsr, fsr2, fsr3 or fsr4 (not %s)", u.c_str());
+    const std::string& q = opt.upscale_quality;
+    if (!q.empty() && q != "quality" && q != "balanced" && q != "performance" && q != "ultra" && q != "native")
+        rt_die("video: --upscale-quality is quality, balanced, performance, ultra or native (not %s)", q.c_str());
+    float ratio = q == "balanced" ? 1.7f : q == "performance" ? 2.0f : q == "ultra" ? 3.0f : q == "native" ? 1.0f : 1.5f;
+    scene_scale = opt.render_scale > 0 ? opt.render_scale : (float)S / ratio;
+    if (msaa > 1) { rt_log("video: no MSAA with --upscale (the upscaler wants aliased input)"); msaa = 1; }
+    rt_log("video: upscaler %s, the scene at x%.3g of the EFB, output x%d", u.c_str(), scene_scale, S);
+#ifdef SWBF3_FFX
+    if (upscaler == Up::fsr) {
+        uint32_t rw = (uint32_t)std::lround(EFB_W * scene_scale), rh = (uint32_t)std::lround(EFB_H * scene_scale);
+        if (!fsr::init(u, rw, rh, (uint32_t)(EFB_W * S), (uint32_t)(EFB_H * S))) {
+            rt_log("video: no FSR: the scene is scaled up bilinearly");
+            upscaler = Up::linear;
+        }
+    }
+#else
+    if (upscaler == Up::fsr) { rt_log("video: this build has no FSR (deps/FidelityFX-SDK): bilinear"); upscaler = Up::linear; }
+#endif
+}
+
+void upscale_shaders() {
+    if (upscaler == Up::off) return;
+    blit_fs = make_shader(nvrhi::ShaderType::Pixel, BLIT_FS);
+    mv_fs = make_shader(nvrhi::ShaderType::Pixel, MV_FS);
+    if (!blit_fs || !mv_fs) rt_die("vulkan: an upscaler shader does not compile");
+    nvrhi::VulkanBindingOffsets offs;
+    offs.setShaderResourceOffset(0).setSamplerOffset(16).setConstantBufferOffset(32).setUnorderedAccessViewOffset(48);
+    nvrhi::BindingLayoutDesc bl;
+    bl.setVisibility(nvrhi::ShaderType::Vertex | nvrhi::ShaderType::Pixel).setBindingOffsets(offs);
+    bl.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0)).addItem(nvrhi::BindingLayoutItem::Texture_SRV(1))
+        .addItem(nvrhi::BindingLayoutItem::Sampler(0)).addItem(nvrhi::BindingLayoutItem::Sampler(1))
+        .addItem(nvrhi::BindingLayoutItem::PushConstants(0, 16));
+    blit_layout = dev->createBindingLayout(bl);
+    nvrhi::BindingLayoutDesc ml;
+    ml.setVisibility(nvrhi::ShaderType::Vertex | nvrhi::ShaderType::Pixel).setBindingOffsets(offs);
+    ml.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1)).addItem(nvrhi::BindingLayoutItem::Sampler(0))
+        .addItem(nvrhi::BindingLayoutItem::PushConstants(0, 128));
+    mv_layout = dev->createBindingLayout(ml);
+}
+
+constexpr uint32_t XF_HOST_JITTER = 0x1070;            // the jitter, EFB pixels (x, y): the renderer's own host words
+void set_jitter(float x, float y) {
+    static const bool flip = std::getenv("SWBF3_JITTER_FLIPY") != nullptr;
+    float jx = x / SC, jy = (flip ? -y : y) / SC;
+    std::memcpy(&xf[XF_HOST_JITTER], &jx, 4);
+    std::memcpy(&xf[XF_HOST_JITTER + 1], &jy, 4);
+    xf_dirty = true;
+}
+
+void begin_scene() {
+    efb_resolve();
+    T = &scene_t;
+    SC = scene_t.s;
+    blit(out_t, scene_t, 15);                             // what is in the EFB so far, at the scene's scale
+    phase = Phase::scene;
+    scene_events = 0;
+    last_persp_event = 0;
+    jit_x = jit_y = 0;
+#ifdef SWBF3_FFX
+    if (upscaler == Up::fsr) fsr::jitter(jit_index, (uint32_t)std::lround(scene_vw * scene_scale), (uint32_t)(scene_vw * S), jit_x, jit_y, jit_phases);
+#endif
+    set_jitter(jit_x, jit_y);
+}
+
+std::vector<uint8_t> read_texture(nvrhi::ITexture* tex, int w, int h, nvrhi::Format f, int bpp);
+float half_to_float(uint16_t h) {
+    uint32_t sgn = (uint32_t)(h >> 15) << 31, e = h >> 10 & 31, m = h & 1023, u;
+    if (e == 0) { float f = (float)m / 16777216.0f; return sgn ? -f : f; }
+    if (e == 31) u = sgn | 0x7F800000u | m << 13;
+    else u = sgn | (e + 112) << 23 | m << 13;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+// SWBF3_MV_DUMP=N: every N scenes, the motion vectors as a PNG (x and y in red and green, 8 per pixel
+// of motion, 128 none) and some values in the log
+void mv_dump(const double* rel) {
+    static const int every = std::getenv("SWBF3_MV_DUMP") ? std::atoi(std::getenv("SWBF3_MV_DUMP")) : 0;
+    if (!every || !opt.dump_dir) return;
+    int w = scene_t.w, h = scene_t.h;
+    uint64_t ph = scene_count % (uint64_t)every;
+    if (ph == (uint64_t)every - 1 || ph <= 1) {   // the scene's colour, this and the last
+        std::vector<uint8_t> c = read_texture(scene_t.col, w, h, nvrhi::Format::RGBA8_UNORM, 4);
+        char name[64];
+        std::snprintf(name, sizeof name, "/col_%06llu.png", (unsigned long long)scene_count);
+        write_png(std::string(opt.dump_dir) + name, w, h, c.data());
+    }
+    if (ph > 1) return;
+    std::vector<uint8_t> raw = read_texture(scene_t.mv, w, h, nvrhi::Format::RG16_FLOAT, 4);
+    std::vector<uint8_t> png((size_t)w * h * 4);
+    double sx = 0, sy = 0, mx = 0;
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+        uint16_t a, b;
+        std::memcpy(&a, &raw[i * 4], 2);
+        std::memcpy(&b, &raw[i * 4 + 2], 2);
+        float x = half_to_float(a), y = half_to_float(b);
+        sx += x; sy += y; mx = std::max(mx, (double)std::hypot(x, y));
+        png[i * 4] = (uint8_t)std::clamp(128.0f + x * 8, 0.0f, 255.0f);
+        png[i * 4 + 1] = (uint8_t)std::clamp(128.0f + y * 8, 0.0f, 255.0f);
+        png[i * 4 + 2] = 128;
+        png[i * 4 + 3] = 255;
+    }
+    auto at = [&](int x, int y) {
+        uint16_t a, b;
+        size_t i = (size_t)y * w + x;
+        std::memcpy(&a, &raw[i * 4], 2);
+        std::memcpy(&b, &raw[i * 4 + 2], 2);
+        static char buf[64];
+        std::snprintf(buf, sizeof buf, "(%.2f %.2f)", half_to_float(a), half_to_float(b));
+        return std::string(buf);
+    };
+    rt_log("mvdump %llu: mean %.3f %.3f max %.2f; corners %s %s centre %s %s %s; rel %.4f %.4f %.4f %.3f / %.4f %.4f %.4f %.3f / %.4f %.4f %.4f %.3f",
+           (unsigned long long)scene_count, sx / (w * h), sy / (w * h), mx, at(20, 20).c_str(), at(w - 20, 20).c_str(),
+           at(w / 2, h * 4 / 10).c_str(), at(20, h * 7 / 10).c_str(), at(w - 20, h * 7 / 10).c_str(),
+           rel[0], rel[1], rel[2], rel[3], rel[4], rel[5], rel[6], rel[7], rel[8], rel[9], rel[10], rel[11]);
+    char name[64];
+    std::snprintf(name, sizeof name, "/mv_%06llu.png", (unsigned long long)scene_count);
+    write_png(std::string(opt.dump_dir) + name, w, h, png.data());
+    std::snprintf(name, sizeof name, "/mv_%06llu.rg16f", (unsigned long long)scene_count);   // raw, rows top first
+    if (FILE* f = std::fopen((std::string(opt.dump_dir) + name).c_str(), "wb")) { std::fwrite(raw.data(), 1, raw.size(), f); std::fclose(f); }
+}
+
+void end_scene() {
+    efb_resolve();
+    ++scene_count;
+    auto now = std::chrono::steady_clock::now();
+    float ms = scene_count > 1 ? std::chrono::duration<float, std::milli>(now - last_scene_time).count() : 16.7f;
+    last_scene_time = now;
+    double rel[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    bool have_prev = cam_prev_ok && cam.view_ok && cam_prev.view_ok;
+    if (have_prev) rel_view(cam_prev.view, cam.view, rel);
+    if (have_prev && camera_jumped(rel)) have_prev = false;
+    static const bool log = std::getenv("SWBF3_R3LOG") != nullptr;
+    if (log && scene_count % 120 == 0)
+        rt_log("r3: scene %llu: view %d prev %d history %d; cut at event %d of %d; move %.3f %.3f %.3f; jitter %.3f %.3f of %d",
+               (unsigned long long)scene_count, cam.view_ok, cam_prev_ok, have_prev, scene_cut, scene_events,
+               rel[3], rel[7], rel[11], jit_x, jit_y, jit_phases);
+    mv_pass(rel, have_prev);
+    mv_dump(rel);
+    bool done = false;
+#ifdef SWBF3_FFX
+    if (upscaler == Up::fsr)
+        done = fsr::dispatch((uint32_t)std::lround(scene_vw * scene_scale), (uint32_t)std::lround(scene_vh * scene_scale),
+                             (uint32_t)(scene_vw * S), (uint32_t)(scene_vh * S), !have_prev, std::clamp(ms, 1.0f, 100.0f));
+#endif
+    T = &out_t;
+    SC = out_t.s;
+    blit(scene_t, out_t, done ? 0 : 15);                  // depth (the HUD may test against it); colour without FSR
+    phase = Phase::done;
+    set_jitter(0, 0);
+    cam_prev = cam;
+    cam_prev_ok = true;
+    ++jit_index;
+}
+
+// before a draw (viewport in EFB pixels: half sizes, top left; the scissor's size). A scene is a
+// perspective draw whose viewport and scissor both cover nearly the whole picture: a menu's 3D
+// model in a box (a full viewport, a small scissor) is not one
+void scene_draw_hook(float wd, float ht, float vx, float vy, int sw, int sh) {
+    if (upscaler == Up::off) return;
+    bool persp = xf[0x1026] == 0;
+    bool full = 2 * wd >= 0.9f * EFB_W && 2 * ht >= 0.7f * EFB_H && sw >= 0.9f * EFB_W && sh >= 0.7f * EFB_H;
+    if (!persp) {                                         // an ortho draw: an event the scene may end at
+        if (phase == Phase::scene && scene_events >= scene_cut) end_scene();
+        if (phase != Phase::out) ++scene_events;
+        return;
+    }
+    if (!full) return;
+    if (phase == Phase::out) {
+        bool origin = std::fabs(vx) < 1 && std::fabs(vy) < 1;
+        scene_vw = origin ? (int)std::lround(2 * wd) : EFB_W;
+        scene_vh = origin ? (int)std::lround(2 * ht) : EFB_H;
+        begin_scene();
+    }
+    last_persp_event = scene_events;
+    if (phase == Phase::scene) {
+        for (int i = 0; i < 6; ++i) cam.p[i] = fx(0x1020 + i);
+        cam.vx = vx * SC;
+        cam.vy = vy * SC;
+        cam.wd = fx(0x101A) * SC;
+        cam.ht = fx(0x101B) * SC;
+        cam.zfar = fx(0x101F) / 16777216.0f;
+        cam.zrange = fx(0x101C) / 16777216.0f;
+        // the port's camera words (swbf3_layer.cpp): the rotation camera to world (3x4, no translation),
+        // then the view's translation; the view (world to eye) is the rotation transposed, with it
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 4; ++j) cam.view[i * 4 + j] = j < 3 ? fx(XF_HOST_VIEW + j * 4 + i) : fx(XF_HOST_VIEW + 12 + i);
+        cam.view_ok = xf[XF_HOST_VIEW] || xf[XF_HOST_VIEW + 5] || xf[XF_HOST_VIEW + 10];
+    }
+}
+
+// before an EFB copy (to a texture: an event; to the XFB: the frame's end)
+void scene_copy_hook(bool xfb) {
+    if (upscaler == Up::off) return;
+    if (xfb) {
+        if (phase == Phase::scene) end_scene();
+        if (phase != Phase::out) scene_cut = last_persp_event;
+        else cam_prev_ok = false;                         // a frame without a scene: no history after it
+        phase = Phase::out;
+        return;
+    }
+    if (phase == Phase::scene && scene_events >= scene_cut) end_scene();
+    if (phase != Phase::out) ++scene_events;
+}
+
 // ---- read-back ----------------------------------------------------------------------------------
 // tex (w x h, of format f) to CPU rows of bpp bytes
 std::vector<uint8_t> read_texture(nvrhi::ITexture* tex, int w, int h, nvrhi::Format f, int bpp) {
@@ -799,9 +1362,9 @@ std::vector<uint8_t> read_texture(nvrhi::ITexture* tex, int w, int h, nvrhi::For
 }
 
 void efb_readback(std::vector<uint32_t>& argb, std::vector<uint32_t>& z) {
-    int W = EFB_W * S, H = EFB_H * S;
+    int W = T->w, H = T->h;
     efb_resolve();
-    std::vector<uint8_t> px = read_texture(efb_col, W, H, nvrhi::Format::RGBA8_UNORM, 4);
+    std::vector<uint8_t> px = read_texture(T->col, W, H, nvrhi::Format::RGBA8_UNORM, 4);
     static Tex depth32;
     if (!depth32.t) {
         nvrhi::TextureDesc d;
@@ -817,7 +1380,7 @@ void efb_readback(std::vector<uint32_t>& argb, std::vector<uint32_t>& z) {
     z.resize((size_t)EFB_W * EFB_H);
     for (int y = 0; y < EFB_H; ++y)
         for (int x = 0; x < EFB_W; ++x) {
-            size_t s = (size_t)y * S * W + (size_t)x * S, d = (size_t)y * EFB_W + x;
+            size_t s = (size_t)std::min((int)(y * SC), H - 1) * W + (size_t)std::min((int)(x * SC), W - 1), d = (size_t)y * EFB_W + x;
             const uint8_t* c = &px[s * 4];
             float f;
             std::memcpy(&f, &dz[s * 4], 4);
@@ -832,9 +1395,10 @@ void copy_readback(uint32_t addr, int rb_w, int rb_h, std::vector<uint8_t>& rgba
     if (it == efb_copies.end() || !it->second.t) return;
     const Tex& t = it->second;
     std::vector<uint8_t> px = read_texture(t.t, t.w, t.h, nvrhi::Format::RGBA8_UNORM, 4);
-    for (int y = 0; y < rb_h && y * S < t.h; ++y)
-        for (int x = 0; x < rb_w && x * S < t.w; ++x)
-            std::memcpy(&rgba[((size_t)y * rb_w + x) * 4], &px[((size_t)y * S * t.w + (size_t)x * S) * 4], 4);
+    float ks = (float)t.w / (float)rb_w;                     // the copy's scale (the target's when it was made)
+    for (int y = 0; y < rb_h && (int)(y * ks) < t.h; ++y)
+        for (int x = 0; x < rb_w && (int)(x * ks) < t.w; ++x)
+            std::memcpy(&rgba[((size_t)y * rb_w + x) * 4], &px[((size_t)(y * ks) * t.w + (size_t)(x * ks)) * 4], 4);
 }
 
 // ---- the swapchain ------------------------------------------------------------------------------
@@ -902,7 +1466,8 @@ void present(uint32_t xfb, float rx, float ry, float rw, float rh, const char* p
     int ww = 0, wh = 0;
     SDL_GetWindowSizeInPixels(win, &ww, &wh);
     if (ww <= 0 || wh <= 0) return;
-    if (!sw.chain || (uint32_t)ww != sw.w || (uint32_t)wh != sw.h) make_swapchain();
+    bool minimized = SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED;
+    if (!minimized && (!sw.chain || (uint32_t)ww != sw.w || (uint32_t)wh != sw.h)) make_swapchain();
     auto it = xfbs.find(xfb);
     if (it == xfbs.end()) it = xfbs.find(last_xfb);
     nvrhi::ITexture* src = it != xfbs.end() ? it->second.t.Get() : dummy_tex.Get();
@@ -922,6 +1487,15 @@ void present(uint32_t xfb, float rx, float ry, float rw, float rh, const char* p
 
     uint32_t f = sw.frame % 2;
     if (frame_done[f]) dev->waitEventQuery(frame_done[f]);     // at most two frames on the GPU
+    if (minimized) {                                           // no swapchain image: the frame is drawn, not shown
+        submit();
+        if (!frame_done[f]) frame_done[f] = dev->createEventQuery();
+        dev->resetEventQuery(frame_done[f]);
+        dev->setEventQuery(frame_done[f], nvrhi::CommandQueue::Graphics);
+        ++sw.frame;
+        dev->runGarbageCollection();
+        return;
+    }
     uint32_t idx = 0;
     vk::Result r = vdev.acquireNextImageKHR(sw.chain, UINT64_MAX, sw.acquired[f], nullptr, &idx);
     if (r == vk::Result::eErrorOutOfDateKHR) { make_swapchain(); return; }
@@ -982,10 +1556,20 @@ void create_device() {
     vk::PhysicalDeviceFeatures f10;
     f10.setDualSrcBlend(true).setSamplerAnisotropy(gpu.getFeatures().samplerAnisotropy).setShaderClipDistance(true)
         .setLogicOp(has_logic_op = gpu.getFeatures().logicOp);
+    // what the FSR DLL's shaders may use when the GPU has it (16-bit types, wave size control)
+    auto have = gpu.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features, vk::PhysicalDeviceVulkan12Features,
+                                 vk::PhysicalDeviceVulkan13Features>();
+    const auto& h11 = have.get<vk::PhysicalDeviceVulkan11Features>();
+    const auto& h12 = have.get<vk::PhysicalDeviceVulkan12Features>();
+    const auto& h13 = have.get<vk::PhysicalDeviceVulkan13Features>();
+    f10.setShaderInt16(have.get<vk::PhysicalDeviceFeatures2>().features.shaderInt16);
+    vk::PhysicalDeviceVulkan11Features f11;
+    f11.setStorageBuffer16BitAccess(h11.storageBuffer16BitAccess).setUniformAndStorageBuffer16BitAccess(h11.uniformAndStorageBuffer16BitAccess);
     vk::PhysicalDeviceVulkan12Features f12;
-    f12.setTimelineSemaphore(true);
+    f12.setTimelineSemaphore(true).setShaderFloat16(h12.shaderFloat16).setPNext(&f11);
     vk::PhysicalDeviceVulkan13Features f13;
-    f13.setDynamicRendering(true).setSynchronization2(true).setPNext(&f12);
+    f13.setDynamicRendering(true).setSynchronization2(true).setSubgroupSizeControl(h13.subgroupSizeControl)
+        .setComputeFullSubgroups(h13.computeFullSubgroups).setPNext(&f12);
     const char* dext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     vk::DeviceCreateInfo dci({}, qci, {}, dext, &f10, &f13);
     vdev = gpu.createDevice(dci);
@@ -1007,30 +1591,50 @@ void create_device() {
     if (!dev) rt_die("vulkan: NVRHI device creation failed");
 }
 
+// an EFB target at scale s: colour (a storage image too when the upscaler writes it), depth, and
+// with mv an RG16F motion-vector target
+void make_target(Target& t, float s, bool uav, bool mv, const char* name) {
+    t.s = s;
+    t.w = (int)std::lround(EFB_W * s);
+    t.h = (int)std::lround(EFB_H * s);
+    nvrhi::TextureDesc cd;
+    cd.setWidth(t.w).setHeight(t.h).setFormat(nvrhi::Format::RGBA8_UNORM).setIsRenderTarget(true).setIsUAV(uav).setDebugName(name)
+        .setClearValue(nvrhi::Color(0, 0, 0, 1)).enableAutomaticStateTracking(nvrhi::ResourceStates::RenderTarget);
+    t.col = dev->createTexture(cd);
+    t.draw = t.col;
+    if (msaa > 1) {
+        nvrhi::TextureDesc md = cd;
+        md.setSampleCount(msaa).setDimension(nvrhi::TextureDimension::Texture2DMS).setIsUAV(false).setDebugName("efb msaa");
+        t.draw = dev->createTexture(md);
+    }
+    nvrhi::TextureDesc dd = cd;
+    dd.setFormat(nvrhi::Format::D32).setIsUAV(false).setDebugName("efb depth").setClearValue(nvrhi::Color(1.0f)).setSampleCount(msaa)
+        .setDimension(msaa > 1 ? nvrhi::TextureDimension::Texture2DMS : nvrhi::TextureDimension::Texture2D)
+        .enableAutomaticStateTracking(nvrhi::ResourceStates::DepthWrite);
+    t.dep = dev->createTexture(dd);
+    t.fb = dev->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(t.draw).setDepthAttachment(t.dep));
+    if (mv) {
+        nvrhi::TextureDesc vd = cd;
+        vd.setFormat(nvrhi::Format::RG16_FLOAT).setIsUAV(false).setDebugName("motion").setClearValue(nvrhi::Color(0));
+        t.mv = dev->createTexture(vd);
+        t.mv_fb = dev->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(t.mv).setDepthAttachment(t.dep));
+    }
+    rt_log("video: %s target %d x %d (x%.3g)", name, t.w, t.h, s);
+}
+
 void setup() {
     glslang::InitializeProcess();
-    nvrhi::TextureDesc cd;
-    cd.setWidth(EFB_W * S).setHeight(EFB_H * S).setFormat(nvrhi::Format::RGBA8_UNORM).setIsRenderTarget(true).setDebugName("efb")
-        .setClearValue(nvrhi::Color(0, 0, 0, 1)).enableAutomaticStateTracking(nvrhi::ResourceStates::RenderTarget);
-    efb_col = dev->createTexture(cd);
     msaa = std::clamp(opt.msaa, 1, 8);
     {
         auto lim = gpu.getProperties().limits;
         while (msaa > 1 && !(lim.framebufferColorSampleCounts & lim.framebufferDepthSampleCounts & vk::SampleCountFlags(static_cast<vk::SampleCountFlagBits>(msaa)))) msaa /= 2;
     }
+    upscale_setup();                                  // may turn msaa off: temporal upscalers want aliased input
     if (msaa > 1) rt_log("video: %dx MSAA", msaa);
-    efb_draw = efb_col;
-    if (msaa > 1) {
-        nvrhi::TextureDesc md = cd;
-        md.setSampleCount(msaa).setDimension(nvrhi::TextureDimension::Texture2DMS).setDebugName("efb msaa");
-        efb_draw = dev->createTexture(md);
-    }
-    nvrhi::TextureDesc dd = cd;
-    dd.setFormat(nvrhi::Format::D32).setDebugName("efb depth").setClearValue(nvrhi::Color(1.0f)).setSampleCount(msaa)
-        .setDimension(msaa > 1 ? nvrhi::TextureDimension::Texture2DMS : nvrhi::TextureDimension::Texture2D)
-        .enableAutomaticStateTracking(nvrhi::ResourceStates::DepthWrite);
-    efb_dep = dev->createTexture(dd);
-    efb_fb = dev->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(efb_draw).setDepthAttachment(efb_dep));
+    make_target(out_t, (float)S, upscaler != Up::off, false, "efb");
+    if (upscaler != Up::off) make_target(scene_t, scene_scale, false, true, "scene");
+    T = &out_t;
+    SC = out_t.s;
 
     nvrhi::BufferDesc rb;
     rb.setByteSize(RING).setCanHaveRawViews(true).setIsVertexBuffer(true).setCpuAccess(nvrhi::CpuAccessMode::Write)
@@ -1097,9 +1701,14 @@ void setup() {
     cl->writeBuffer(quad_ibo, qi.data(), qi.size() * 4);
     uint32_t white = 0xFFFFFFFFu;
     cl->writeTexture(dummy_tex, 0, 0, &white, 4);
-    cl->clearTextureFloat(efb_draw, nvrhi::AllSubresources, nvrhi::Color(0, 0, 0, 1));
-    if (msaa > 1) cl->clearTextureFloat(efb_col, nvrhi::AllSubresources, nvrhi::Color(0, 0, 0, 1));
-    cl->clearDepthStencilTexture(efb_dep, nvrhi::AllSubresources, true, 1.0f, false, 0);
+    for (Target* t : {&out_t, &scene_t}) {
+        if (!t->col) continue;
+        cl->clearTextureFloat(t->draw, nvrhi::AllSubresources, nvrhi::Color(0, 0, 0, 1));
+        if (msaa > 1) cl->clearTextureFloat(t->col, nvrhi::AllSubresources, nvrhi::Color(0, 0, 0, 1));
+        cl->clearDepthStencilTexture(t->dep, nvrhi::AllSubresources, true, 1.0f, false, 0);
+        if (t->mv) cl->clearTextureFloat(t->mv, nvrhi::AllSubresources, nvrhi::Color(0));
+    }
+    upscale_shaders();
     make_swapchain();
 }
 

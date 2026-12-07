@@ -755,6 +755,8 @@ void video_run(const char* title) {
     }
     rt_log("video: internal resolution x%d (EFB %d x %d)", S, EFB_W * S, EFB_H * S);
     be->init(win, S);
+    // SWBF3_MINIMIZED=1: start minimised (unattended runs; the Vulkan backend still draws and dumps)
+    if (std::getenv("SWBF3_MINIMIZED")) SDL_MinimizeWindow(win);
 
     auto t0 = Clock::now(), t_title = t0;
     uint64_t frames_then = 0;

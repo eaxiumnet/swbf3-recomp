@@ -203,7 +203,43 @@ void pad_main() {
     }
 }
 
+// R3 (docs/renderer_plan.md): the camera of each scene pass, into the FIFO.
+// 803E2678 copies the camera's rotation (3x4 at 80942EB8, camera to world, no
+// translation: the game draws relative to the camera) to 80941560 once per
+// pass, before the pass's draws. The view's translation (eye space, so it turns
+// with the camera) is kept after it, at 80942EE8. The
+// renderer needs it for camera motion vectors; read anywhere else, it would
+// be a frame off whenever the GP runs behind the CPU (a FIFO breakpoint holds
+// the next frame's commands). So it travels with the commands: an XF load to
+// XF_HOST_VIEW, an address with no GX register, which the renderer records.
+PPCFunc o_view;
+void view_to_fifo() {
+    ppc_mmio_write(0xCC008000, 0x10, 1);
+    ppc_mmio_write(0xCC008000, 14u << 16 | XF_HOST_VIEW, 4);
+    for (uint32_t i = 0; i < 12; ++i) ppc_mmio_write(0xCC008000, ld32(0x80941560 + 4 * i), 4);
+    for (uint32_t i = 0; i < 3; ++i) ppc_mmio_write(0xCC008000, ld32(0x80942EE8 + 4 * i), 4);
+    static const bool log = std::getenv("SWBF3_VIEWLOG") != nullptr;
+    static int n = 0;
+    if (log && ++n % 120 == 0) {
+        std::string s;
+        char b[24];
+        for (uint32_t a = 0x80942E60; a < 0x80942F60; a += 4) { float f; uint32_t u = ld32(a); std::memcpy(&f, &u, 4); std::snprintf(b, sizeof b, " %.2f", f); s += b; }
+        rt_log("viewlog %d:%s", n, s.c_str());
+    }
+}
+
 void install() {
+    if (!std::getenv("SWBF3_NO_VIEW"))
+        o_view = rt_override(0x803E2678, "the pass's view (+ into the FIFO for the renderer)", [](PPCContext& c) {
+            o_view(c);
+            view_to_fifo();
+        });
+    // SWBF3_TRACE_AT=T: the GX commands of the first frame after T seconds to gxtrace_N.txt (as F12)
+    if (const char* e = std::getenv("SWBF3_TRACE_AT"))
+        std::thread([](double t) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(t));
+            gx_trace_next_frame();
+        }, std::atof(e)).detach();
     o_poll = rt_override(0x80468248, "inputHW_PollControllers (+ PC motion pulses)", [](PPCContext& c) {
         // a pulse holds for kHold polls: about 100 ms, as long as a real flick reads
         static uint32_t age[32];

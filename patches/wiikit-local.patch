@@ -205,7 +205,7 @@ index 356b1e4..5ae4cf2 100644
          size_t got = std::fread(out + (a - off), 1, (size_t)(b - a), f);
          (void)got;
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..5a56904 100644
+index f3b4379..fca0c07 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
 @@ -21,6 +21,7 @@
@@ -216,7 +216,18 @@ index f3b4379..5a56904 100644
  #include "rt.h"
  #include <atomic>
  #include <chrono>
-@@ -96,7 +97,8 @@ bool bp_reached() { return bp_enabled() && gp_rptr() == bp_addr(); }
+@@ -42,7 +43,9 @@ uint16_t cp_reg16[0x40];                           // CP MMIO, 0xCC000000
+ uint16_t pe_ctrl, pe_token;                        // PE MMIO: interrupt control, token
+ uint32_t cp[0x100];                                // CP internal registers (VCD, VAT, arrays)
+ uint32_t bp[0x100];
+-uint32_t xf[0x1058];
++// 0x1058-0x107F: no GX register; a port's host data injected into the FIFO as
++// XF loads (XF_HOST in video.h), recorded as any XF load
++uint32_t xf[XF_HOST_END];
+ uint32_t bp_mask = 0xFFFFFF;
+ std::vector<uint8_t> stream;                       // bytes not yet parsed
+ bool desync = false;
+@@ -96,7 +99,8 @@ bool bp_reached() { return bp_enabled() && gp_rptr() == bp_addr(); }
  uint32_t held_bytes() { return (uint32_t)held.size() * 32; }
  uint32_t cp_hiwater() { return (uint32_t)(cp_reg16[0x15] & 0x3FFF) << 16 | cp_reg16[0x14]; }
  uint32_t cp_lowater() { return (uint32_t)(cp_reg16[0x17] & 0x3FFF) << 16 | cp_reg16[0x16]; }
@@ -226,7 +237,7 @@ index f3b4379..5a56904 100644
  bool cp_underflow() { return held_bytes() < cp_lowater(); }
  
  uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
-@@ -109,7 +111,7 @@ void warn_once(const char* what, uint32_t v) {
+@@ -109,7 +113,7 @@ void warn_once(const char* what, uint32_t v) {
  
  // guest physical range [a, a + n) is in MEM1 or MEM2
  bool mem_ok(uint32_t a, size_t n) {
@@ -235,7 +246,18 @@ index f3b4379..5a56904 100644
  }
  
  // ---- the record ------------------------------------------------------------------------------
-@@ -794,7 +796,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
+@@ -485,8 +489,8 @@ void bp_write(uint32_t v) {
+ }
+ 
+ void xf_load(uint32_t addr, uint32_t n, const uint8_t* src) {
+-    if (addr >= 0x1058) return;
+-    if (addr + n > 0x1058) n = 0x1058 - addr;
++    if (addr >= XF_HOST_END) return;
++    if (addr + n > XF_HOST_END) n = XF_HOST_END - addr;
+     for (uint32_t i = 0; i < n; ++i) xf[addr + i] = be32(src + 4 * i);
+     if (FILE* tf = trace_file()) {
+         std::fprintf(tf, "XF %04X %u:", addr, n);
+@@ -794,7 +798,7 @@ void gx_pipe_burst(const uint8_t* b, int n) {
      held.push_back(h);
      if (cp_overflow()) {
          static bool told = false;
@@ -244,7 +266,7 @@ index f3b4379..5a56904 100644
      }
      if (bp_reached() || cp_overflow()) os_raise();   // the GP has come to the breakpoint, or the FIFO is full
  }
-@@ -874,3 +876,4 @@ void gx_report() {
+@@ -874,3 +878,4 @@ void gx_report() {
             (unsigned long long)st.done, (unsigned long long)st.uploads, (unsigned long long)st.peeks,
             (unsigned long long)st.readbacks);
  }
@@ -450,20 +472,36 @@ index 8fa3ddb..cadabd0 100644
  ClassicState video_classic(int chan) {
      std::lock_guard<std::mutex> lk(pad_mx);
 diff --git a/runtime/video.h b/runtime/video.h
-index 3853216..9484f31 100644
+index 3853216..f2994bc 100644
 --- a/runtime/video.h
 +++ b/runtime/video.h
-@@ -78,6 +78,9 @@ struct VideoOptions {
+@@ -35,6 +35,10 @@ struct GVtx {
+ static_assert(sizeof(GVtx) == 132, "GVtx layout");
+ 
+ enum : uint8_t { VC_BP = 1, VC_XF, VC_DRAW, VC_TEXUP, VC_TEXBIND, VC_TEXEFB, VC_FRAME, VC_DRAWDONE };
++// XF addresses past GX's (0x1058-0x107F): host data a port puts into the FIFO
++// as ordinary XF loads, in order with the game's commands (renderer_plan.md
++// R3): 0x1060-0x106E the camera of the scene pass that follows (a port's own layout)
++constexpr uint32_t XF_GX_END = 0x1058, XF_HOST_END = 0x1080, XF_HOST_VIEW = 0x1060;
+ enum : uint8_t { VTX_COL0 = 1, VTX_COL1 = 2, VTX_NRM = 4, VTX_NBT = 8 };
+ 
+ // gxshader.cpp: a register that shapes a program's code, masked to the bits
+@@ -78,6 +82,14 @@ struct VideoOptions {
      // the background as the game starts, before it first draws with them.
      std::string shader_list;                 // the list this machine's runs add to; empty = none
      std::vector<std::string> shader_lists;   // lists only read (--shader-list): a port's own
 +    std::string renderer;                    // the backend (a port's renderer: gl, vulkan); empty = the port's default
 +    int msaa = 1;                            // samples per EFB pixel
 +    int aniso = 1;                           // maximum anisotropy of mip-mapped linear sampling
++    // a temporal upscaler (a port's renderer: fsr, fsr2, fsr3, fsr4; empty or off = none): the 3D scene is
++    // drawn at the EFB x scale / ratio, upscaled to EFB x scale, and the HUD drawn after at EFB x scale
++    std::string upscale;
++    std::string upscale_quality;             // quality (1.5), balanced (1.7), performance (2), ultra (3); default quality
++    float render_scale = 0;                  // the scene's scale with the upscaler, overriding the quality's ratio
      int input = -1;                          // channel 1's sources, INPUT_MODE_* (windows.h has INPUT_*); -1: the key file's
  };
  enum { INPUT_MODE_AUTO, INPUT_MODE_PAD, INPUT_MODE_KEYBOARD };
-@@ -89,8 +92,18 @@ void video_configure(const VideoOptions& o);
+@@ -89,8 +101,18 @@ void video_configure(const VideoOptions& o);
  // sign of KPAD's acc.z then, while a game's expectation is found out)
  // The Nunchuk (for a game that plays with one: wpad_set_nunchuk): C and Z in
  // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).
@@ -484,7 +522,7 @@ index 3853216..9484f31 100644
  // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
  // DualSense, Switch Pro...) are Classic Controllers, on channels in the
 diff --git a/runtime/wiiboot.cpp b/runtime/wiiboot.cpp
-index 245344a..97b70f0 100644
+index 245344a..44230d2 100644
 --- a/runtime/wiiboot.cpp
 +++ b/runtime/wiiboot.cpp
 @@ -48,7 +48,7 @@ int main(int argc, char** argv) {
@@ -496,17 +534,20 @@ index 245344a..97b70f0 100644
                               "                            [--input auto|pad|keyboard]\n");
          return 2;
      }
-@@ -66,6 +66,9 @@ int main(int argc, char** argv) {
+@@ -66,6 +66,12 @@ int main(int argc, char** argv) {
          else if (!std::strcmp(argv[i], "--no-video")) vo.enabled = false;
          else if (!std::strcmp(argv[i], "--no-audio")) audio = false;
          else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) vo.scale = std::atoi(argv[++i]);
 +        else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) vo.renderer = argv[++i];
 +        else if (!std::strcmp(argv[i], "--msaa") && i + 1 < argc) vo.msaa = std::max(1, std::atoi(argv[++i]));
 +        else if (!std::strcmp(argv[i], "--aniso") && i + 1 < argc) vo.aniso = std::max(1, std::atoi(argv[++i]));
++        else if (!std::strcmp(argv[i], "--upscale") && i + 1 < argc) vo.upscale = argv[++i];
++        else if (!std::strcmp(argv[i], "--upscale-quality") && i + 1 < argc) vo.upscale_quality = argv[++i];
++        else if (!std::strcmp(argv[i], "--render-scale") && i + 1 < argc) vo.render_scale = std::atof(argv[++i]);
          else if (!std::strcmp(argv[i], "--frames-ahead") && i + 1 < argc) vo.frames_ahead = std::max(1, std::atoi(argv[++i]));
          else if (!std::strcmp(argv[i], "--dump") && i + 1 < argc) vo.dump_dir = argv[++i];
          else if (!std::strcmp(argv[i], "--dump-every") && i + 1 < argc) vo.dump_every = std::max(1, std::atoi(argv[++i]));
-@@ -83,6 +86,10 @@ int main(int argc, char** argv) {
+@@ -83,6 +89,10 @@ int main(int argc, char** argv) {
              ++i;
          } else if (!std::strcmp(argv[i], "--fullscreen")) vo.fullscreen = true;
          else if (!std::strcmp(argv[i], "--keys") && i + 1 < argc) vo.keys = argv[++i];
