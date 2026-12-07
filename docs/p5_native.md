@@ -196,3 +196,11 @@ RESULT_TABLE
 * With meshes resident, the next steps are:
   * drawing items without the per-item state replay (a native material table);
   * a GP thread, since the parse is now small.
+
+## Status 2026-12-07 (after merging master)
+
+The merge with master (the Vulkan R3 renderer and the runtime guard) builds, and a
+170 s smoke run (GL, P5 on, `SWBF3_STATS=1`) starts a match with no crash: 5,520 list
+calls/s, 3,780 kept, 59% of vertices (2.26 M of 3.8 M) and 88.5% of primitives served
+from 92 kept meshes (5 MB), 0 verify mismatches. FPS was not compared against master
+(the smoke run is vsync-capped); the kept-vertex share is the mechanism's measure.
