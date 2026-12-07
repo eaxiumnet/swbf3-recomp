@@ -52,3 +52,5 @@ GXCopyDisp                   # a frame's end: the previous matrices' frame count
 8001DBD8   # mathApproachf: ai_pilot_missiles (only at 8003BC3C)
 80044F18   # AI aim with lead: ai_pilot_missiles (restores before the primary path, 8003BCCC)
 80041CA8   # AI pilot fire: ai_pilot_missiles (counts secondaries fired from 8003BDE0)
+803AFB60   # fontDraw: SWBF3_FONTLOG text trace (src/swbf3_layer.cpp)
+80287608   # CGuiMenuTextBox::Render: the scoreboard's two "Hold" boxes are not drawn

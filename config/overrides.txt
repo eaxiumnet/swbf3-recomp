@@ -22,6 +22,7 @@
 8014FC04=on   # W8: a saber hero on foot moves relative to its facing (locked on still circles)
 803067F8=on   # the hero prompt's [holocronSwitcherOn] glyph shows the Wii's 1 button
 800D86E8=on   # Sound Setup: the OUTPUT toggle shows STEREO (the game never sets it; docs/qa_menus.md #5)
+80287608=on   # scoreboard: the two stray "Hold" text boxes over the team headers are not drawn (docs/qa_menus.md #3)
 804A3CBC=on   # P2: DVDReadPrio reads the host file directly (off: the emulated DI over IPC)
 803F0A70=on   # P2: hwStreamReadAsync reads now and marks the stream ready (off: DVDReadAsyncPrio over IPC)
 # Gameplay fixes (docs/fixes.md)

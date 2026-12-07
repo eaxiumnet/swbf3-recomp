@@ -36,7 +36,7 @@ window and presentation follow `--aspect 16:9|4:3`, and the size comes from
 |---|---|---|---|---|
 | 1 | Spawn map (IA, both renderers, both aspects) | The map panel is a large empty white rectangle; only labels such as "STAR II" draw | `ia_gl_169/frame_004800`, `ia_gl_43b/frame_008520` | open: renderer (likely a render-to-texture / EFB copy the map is drawn into) |
 | 2 | In-match radar, bottom right | Only the markers draw (player arrow, blue squares); the radar backdrop is missing | `ia_gl_169/frame_005760`, `qa/squares_zoom.png` | open: renderer, probably the same cause as #1 |
-| 3 | Scoreboard | "Hold" is drawn over "Rebellion"; the right header shows "OLD"; long names wrap onto a clipped second line (Sienna, Ereen, Canis) | `ia_gl_169/frame_008040` | open: needs checking against the console before a fix |
+| 3 | Scoreboard | "Hold" is drawn over "Rebellion"; the right header shows "OLD"; long names wrap onto a clipped second line (Sienna, Ereen, Canis) | `ia_gl_169/frame_008040` | **fixed** (the overlap): the pause scoreboard's layout (`ingame.war`) has two text boxes, `ingm_DC_text22/23`, whose only text is `STR_HOLD` ("Hold"); nothing sets or hides them, so they draw over the team tab headers (traced with `SWBF3_FONTLOG=1`). The same data draws the same on a console, so this is an original layout leftover; override 80287608 skips those two boxes (`run_l1/qa/score/frame_010200`). Left as is: the wrapped long names (the game's own font and cell width) and the unselected tab's empty header |
 | 4 | Main menu help line | Clipped: "START OR RESUME A SINGLE PLAYER STO…", "CUSTOMIZE YOUR GAMEPLAY PREFERENCE…" | `options` run (main menu frames) | open: original strings; probably also clipped on the console (font metrics) |
 | 5 | Options > Sound | Shows "OUTPUT: MONO" while the output is stereo (measured L-R/L = 0.39; SYSCONF `IPL.SND=1`) | `options` run (Sound page) | **fixed**: the page callback 800D86E8 never sets its OUTPUT toggle (`comm_MC_tggl21`; on save it is looked up and dropped), so it showed entry 0. Override 800D86E8 sets entry 1, STEREO, after the page fills (`run_l1/qa/sound/frame_001740`) |
 | 6 | Transition into a match | One fully grey frame | `ia_gl_169/frame_001320` | minor |
@@ -83,7 +83,7 @@ The repoint was therefore not kept as an override.
    (for example with a write-watch on its draw list), then hide or fill it.
 3. **#5, MONO label:** fixed (override 800D86E8). The toggle is display only on
    the Wii: the output is the system setting (SYSCONF `IPL.SND`, stereo).
-4. **#3, scoreboard overlap:** compare with console footage first.
+4. **#3, scoreboard overlap:** fixed (override 80287608).
 5. **#4 and #8:** check against the console; leave them if they are original.
 
 Cheap fixes done in this pass: #10 (hint glyph). The rest need investigation

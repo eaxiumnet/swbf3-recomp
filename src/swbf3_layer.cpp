@@ -34,7 +34,7 @@ bool video_wants_motion();     // src/render/video.cpp: the R3 hooks feed only a
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
     o_alloc, o_expalloc, o_periodic, o_explosion, o_effect_slot, o_effect_spawn, o_flak_tick, o_dist2, o_attack, o_approach, o_lead, o_fire,
-    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read, o_dispatch, o_sound_page;
+    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read, o_dispatch, o_sound_page, o_textbox;
 uint32_t g_missile_st = 0; bool g_missile_set = false; float g_missile_val = 0;   // ai_pilot_missiles
 std::map<uint32_t, double> g_missile_last;   // pilot state -> time of its last secondary
 double now_s() { static auto t0 = std::chrono::steady_clock::now(); return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
@@ -916,6 +916,29 @@ void install() {
     o_scoreboard = rt_override(0x8018BB54, "create_GUI_Menu_Scoreboard_BF", [](PPCContext& c) {
         if (std::getenv("SWBF3_FIXLOG")) rt_log("fix: GUI_Menu_Scoreboard_BF created");
         o_scoreboard(c);
+    });
+    // SWBF3_FONTLOG=1: each text fontDraw (803AFB60) draws, once per (text, three callers), so a
+    // stray label can be traced to its widget (docs/qa_menus.md #3).
+    if (std::getenv("SWBF3_FONTLOG")) {
+        static PPCFunc o_font = rt_override(0x803AFB60, "fontDraw (SWBF3_FONTLOG)", [](PPCContext& c) {
+            static std::set<std::string> seen;
+            std::string s; uint32_t a = c.r[3];
+            bool wide = a && ld8(a) == 0 && ld8(a + 1);
+            for (int i = 0; a && i < 64; ++i) { uint32_t ch = wide ? ld16(a + 2 * i) : ld8(a + i); if (!ch) break; s += ch < 128 ? (char)ch : '?'; }
+            uint32_t f1 = ld32(c.r[1]), f2 = f1 ? ld32(f1) : 0;
+            char k[160]; std::snprintf(k, sizeof k, "%08X %08X %08X flags %X '%s'", c.lr, f1 ? ld32(f1 + 4) : 0, f2 ? ld32(f2 + 4) : 0, c.r[4], s.c_str());
+            if (seen.insert(k).second) rt_log("font: %s", k);
+            o_font(c);
+        });
+    }
+    // Scoreboard "Hold" (docs/qa_menus.md #3): the pause scoreboard's layout (ingame.war) has two
+    // text boxes, ingm_DC_text22/23, whose only text is STR_HOLD ("Hold"); nothing sets or hides
+    // them, so they draw over the team tab headers ("Hold" over "Republic", a clipped "OLD" on the
+    // right). CGuiMenuTextBox::Render (this; the box's name inline at +0x60) skips those two.
+    o_textbox = rt_override(0x80287608, "CGuiMenuTextBox::Render (the scoreboard's two \"Hold\" boxes are not drawn)", [](PPCContext& c) {
+        std::string name = guest_str(c.r[3] + 0x60);
+        if (name == "ingm_DC_text22" || name == "ingm_DC_text23") return;
+        o_textbox(c);
     });
 
     // docs/fixes.md #5 bot probe (SWBF3_BOTDUMP=1: hex dumps of the first brains).
