@@ -92,7 +92,7 @@ while [ "$attempt" -le "$ATTEMPTS" ]; do
     wait "$pid" 2>/dev/null
     loaded=$(grep -a -c "bg/$MAP/" "$LOG")
     match=$(grep -a -c "Averages have been reset" "$LOG")
-    crash=$(grep -a -c -E "guest read at|guest write at|rt_die|PPCHalt" "$LOG")
+    crash=$(grep -a -c -E "guest read at|guest write at|host access violation|rt_die|PPCHalt" "$LOG")
     space=$(grep -a -c "space spawn vehicle has no template" "$LOG")
     team=$(grep -a -c "entity query from" "$LOG")
     route=$(grep -a -c "route chain at" "$LOG")

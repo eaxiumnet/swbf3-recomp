@@ -210,7 +210,7 @@ for every attempt, and the fixed-time input script opens Instant Action on Hoth 
 starts a match; 345 s, GL, minimised (`WIIKIT_NOFOCUS=1`), guards on.  A run that has not loaded the
 map by 110 s is killed and retried (an intermittent host GPU-watchdog recovery can leave the frontend
 on the wrong screen).  A pass is the map's `bg/<map>/` load, two `Averages have been reset` lines and
-no fatal guest read; `SWBF3_FIXLOG=1` records the guard hits.  Build the run overlay and the
+no fatal guest read or host violation; `SWBF3_FIXLOG=1` records the guard hits.  Build the run overlay and the
 levelselect from the same pack upload: the newest Addon zips in `SWBF3_mods/xbenjames` (2026-12-06
 23:21) make bf1_end1's setup 57,532 bytes, the older `swbf3pc_packs_v0.4.2` snapshot 57,528; use the
 former.  A block from the older set against the newer overlay loads bf1_end1 and then reads NULL in
@@ -246,14 +246,18 @@ former.  A block from the older set against the newer overlay loads bf1_end1 and
 In the earlier lane's A/B (commit `f0bb6bd`; no log kept in `run_xb`), `--override 80046B0C=off` crashed
 bf1_tat1 at match start (`guest read at 0000019A`); the guarded run above passes.  bf2_pol1 also needs the
 route count-fit (commit `f0bb6bd`, in this build): without it a route chain reaches a node it cannot
-handle at `sub_802BCCCC+0x90`.  No log in the seven passing runs has a fatal guest read.  Logs:
+handle at `sub_802BCCCC+0x90`.  No log in the seven passing runs has a fatal guest read or host
+violation.  Logs:
 `run_xb/convmap_<map>/log_<n>.txt`, summary `run_xb/convmap_summary.txt`; the mismatch evidence is
 `run_xb/convmap_old_end1/log_1.txt`, `log_2.txt` and `build.log`.
 
 The table is from the fixes build `606c2ac` (09:25).  A `wiiboot` built from the merged branch
-(`0a7a13b`, with the wiikit local patch and the merged config) re-ran bf1_end1: 345 s, match, space 5,
-no fatal read (`recomp_fixes/run_merge/convmap_bf1_end1/log_1.txt`).  Reproduce one map from this
-worktree:
+(`0a7a13b`, with the wiikit local patch and the merged config) does **not** pass: bf1_end1 loads, the
+match starts (space 5), then at ~120 s it stops with `wiikit: host access violation at 0000000065850000`
+(`recomp_fixes/run_merge/convmap_bf1_end1/log_merged_default_config.txt`).  With the fixes config (the
+four master L1 hooks absent) the same merged binary runs 180 s cleanly (8,245 frames), so one of those
+default-on hooks, not the merge, produces the violation.  The branch must not land on master until this
+is fixed; the table remains the fixes build's result.  Reproduce one map from this worktree:
 
 ```sh
 cd /c/Users/Support/Downloads/SWBF3_work/recomp_l4
