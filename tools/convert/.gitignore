@@ -1,0 +1,8 @@
+# build output
+/target
+# anything the tools write from game data (never commit)
+/out/
+*.wav
+*.dsp
+*.lvl
+*.json.local
