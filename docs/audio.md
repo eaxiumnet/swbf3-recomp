@@ -93,6 +93,11 @@ clock thread. Output goes to SDL3 at 32 kHz, and SDL resamples to the device rat
   paths. Maps differ between runs (Instant Action picks one), so match levels are compared
   per scene, not sample by sample.
 - **Switching back.** `804B60C4=off` and `804AE064=off` together restore the emulated DSP.
+- **Output knobs (defaults unchanged).** `WIIKIT_AUDIO_BUFFER=N` sets the SDL device buffer in
+  sample frames (default 256, about 5 ms; a larger one trades latency for safety against
+  crackle when the game thread is late). `WIIKIT_AUDIO_RATIO=0` turns off the playback-rate
+  control that holds the queue at 20 ms, to tell whether its constant small changes are what
+  buzzes on sustained tones. The device's real format is logged at start.
 
 ## A2: disc-stream slots (on by default: 8042653C, 8042681C, 8042CA64)
 

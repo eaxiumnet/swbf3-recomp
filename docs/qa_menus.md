@@ -34,13 +34,13 @@ window and presentation follow `--aspect 16:9|4:3`, and the size comes from
 
 | # | Where | Problem | Ref | Status |
 |---|---|---|---|---|
-| 1 | Spawn map (IA, both renderers, both aspects) | The map panel is a large empty white rectangle; only labels such as "STAR II" draw | `ia_gl_169/frame_004800`, `ia_gl_43b/frame_008520` | open: renderer (likely a render-to-texture / EFB copy the map is drawn into) |
-| 2 | In-match radar, bottom right | Only the markers draw (player arrow, blue squares); the radar backdrop is missing | `ia_gl_169/frame_005760`, `qa/squares_zoom.png` | open: renderer, probably the same cause as #1 |
-| 3 | Scoreboard | "Hold" is drawn over "Rebellion"; the right header shows "OLD"; long names wrap onto a clipped second line (Sienna, Ereen, Canis) | `ia_gl_169/frame_008040` | open: needs checking against the console before a fix |
+| 1 | Spawn map (IA, both renderers, both aspects) | The map panel is a large empty white rectangle; only labels such as "STAR II" draw | `ia_gl_169/frame_004800`, `ia_gl_43b/frame_008520` | open, not a renderer bug: see "Spawn map and radar" below |
+| 2 | In-match radar, bottom right | Only the markers draw (player arrow, blue squares); the radar backdrop is missing | `ia_gl_169/frame_005760`, `qa/squares_zoom.png` | open, same cause as #1 (below) |
+| 3 | Scoreboard | "Hold" is drawn over "Rebellion"; the right header shows "OLD"; long names wrap onto a clipped second line (Sienna, Ereen, Canis) | `ia_gl_169/frame_008040` | **fixed** (the overlap): the pause scoreboard's layout (`ingame.war`) has two text boxes, `ingm_DC_text22/23`, whose only text is `STR_HOLD` ("Hold"); nothing sets or hides them, so they draw over the team tab headers (traced with `SWBF3_FONTLOG=1`). The same data draws the same on a console, so this is an original layout leftover; override 80287608 skips those two boxes (`run_l1/qa/score/frame_010200`). Left as is: the wrapped long names (the game's own font and cell width) and the unselected tab's empty header |
 | 4 | Main menu help line | Clipped: "START OR RESUME A SINGLE PLAYER STO…", "CUSTOMIZE YOUR GAMEPLAY PREFERENCE…" | `options` run (main menu frames) | open: original strings; probably also clipped on the console (font metrics) |
-| 5 | Options > Sound | Shows "OUTPUT: MONO" while the output is stereo (measured L-R/L = 0.39; SYSCONF `IPL.SND=1`) | `options` run (Sound page) | open: the label is read from somewhere other than IPL.SND |
+| 5 | Options > Sound | Shows "OUTPUT: MONO" while the output is stereo (measured L-R/L = 0.39; SYSCONF `IPL.SND=1`) | `options` run (Sound page) | **fixed**: the page callback 800D86E8 never sets its OUTPUT toggle (`comm_MC_tggl21`; on save it is looked up and dropped), so it showed entry 0. Override 800D86E8 sets entry 1, STEREO, after the page fills (`run_l1/qa/sound/frame_001740`) |
 | 6 | Transition into a match | One fully grey frame | `ia_gl_169/frame_001320` | minor |
-| 7 | In match, top right | Translucent grey band (x 765-1218, y 55-92 at 1280x720) left by the [ART] overlay; see below | `qa/art_compare.png`, `qa/art_bench_ref.png` | open |
+| 7 | In match, top right | Translucent grey band (x 765-1218, y 55-92 at 1280x720) left by the [ART] overlay; see below | `qa/art_compare.png`, `qa/art_bench_ref.png` | **fixed**: the debug text overlay (803AE054) still drew each [ART] line's 20 % black box with the text emptied; override 803AE054 skips the overlay (below) |
 | 8 | Story campaign screen | Description bar is empty | `story` run | probably original; unconfirmed |
 | 9 | Multiplayer | One "SPLIT SCREEN" item in a mostly empty box | `play` run | expected (no online) |
 | 10 | Hint prompts | `[holocronSwitcherOn]` drew nothing | `hint_hoth` | **fixed** (1c4a972): the prompt now shows the 1 button, e.g. "Play as Pilot Luke? (1) to accept" |
@@ -75,15 +75,67 @@ bytes) and 0x80702D30 (30 bytes).
 
 The repoint was therefore not kept as an override.
 
+## Spawn map and radar (#1, #2): findings
+
+Traced on GL with `WIIKIT_EFBDUMP` + `WIIKIT_DRAWLOG` (the drawlog now also
+prints each draw's vertex colour, TEV stage 0/1, channel and used texture maps,
+with "copy"/"tex" and found/MISSING), and `SWBF3_DVDLOG=1`. Runs in
+`SWBF3_work\recomp\run_l1\qa\efb`, `radar`, `dvd`.
+
+- **Not an EFB-copy problem.** The 448x448 copies are the glow chain; every
+  EFB copy the frame samples is found. The scene copies (320x224, 640x448)
+  are the post chain, sampled by full-screen quads.
+- **Spawn-map box:** the panel is three draws at ndc (0.255, -0.3): an
+  alpha-only write of the mask texture (`misctex/frontend/minimap_mask`,
+  blend off, colour update off), a white untextured quad blended
+  DSTALPHA / INVDSTALPHA, then the frame. Nothing is drawn into the box. The EFB
+  is RGB8_Z24 (`bp 0x43 = 0x40`), so the mask is not stored and the hardware
+  reads dst alpha as 1: the box is white on a console too (our blend follows
+  that rule). With an alpha EFB the mask would clip a minimap drawn into it,
+  but no minimap draw exists.
+- **Radar:** the HUD sets a 112x112 viewport bottom right (EFB 499..611,
+  287..399). Only one draw uses it: the markers (5 quads, `667FFF`). There is no
+  backdrop, box or glass draw.
+- **Cause: the per-level minimap is never loaded.** Each level's setup lists
+  its minimaps under `minimapsets`. For example Kashyyyk lists
+  `misctex/hud/kas_minimap;x,y;corners;uvs`, and `misctex/hud/*_minimap.wit`
+  exist on the disc for every map. In a whole match no `*_minimap.wit` is
+  opened. Only the icon atlas (`atlas/hud/minimap`) and
+  `minimap_mask`/`map_box`/`map_bitmask`/`map_glass_effect` are opened.
+  `CDrawAsBackgroundComponent::Serialise` (802BA75C) reads `minimapsets` last
+  and drops the result. `GUI_Map_Rendering::vf05` (8027C99C) loads only the
+  12-entry icon atlas. In r2.91120a the minimap is unfinished.
+- **Fix (not done):** a native minimap. Parse `minimapsets` from the level's
+  setup, load the textures, draw them in the radar viewport under the markers
+  (position and rotation from the player) and into the spawn-map box. Hide
+  the white quad while no minimap is drawn. This is a feature of a few days,
+  not a QA fix.
+
+## [ART] band (#7): found and fixed
+
+`WIIKIT_EFBDUMP_EVERY=4` on an in-match frame shows the band appearing between
+the radar markers and the frame's last full-screen quad. It is one draw: an
+untextured triangle strip of 4 at ndc (0.197, 0.904), colour `00000033` (black,
+20 % alpha), no texture, blend SRCALPHA/INVSRCALPHA (`cm F4AD`). This is the
+background box of the [ART] debug text. The strings are blanked, so the text is
+gone but the box stays. None of `gfxDrawQuadGradient`, `gfxDrawCapQuad`,
+`gfxDrawQuadUV` or `gfxDrawQuadUV2` draws it (logged by caller), and the [ART]
+text does not go through `fontDraw` either. It is the engine's debug text
+overlay, 803AE054. Its only caller is 80380A28, from `engineTick`, and it
+draws its queued lines with `fontPrint` directly, each on a black box. The
+override skips the overlay unless `SWBF3_ART_WARNINGS=1`. A/B on the Play
+menu (frame 1500, `run_l1\qa\fe_on` / `fe_off`): the same picture, two
+draws fewer (1110 against 1112), and the `00000033` box is gone. A full
+match draws its menus, HUD, hints and spawn map as before (`run_l1\qa\art_on`).
+
 ## Fix list
 
-1. **#1 and #2, spawn map and radar:** find the texture-copy / render-target
-   path these panels use. This is renderer work and the highest player impact.
-2. **#7, [ART] band:** find which HUD element owns the panel at that position
-   (for example with a write-watch on its draw list), then hide or fill it.
-3. **#5, MONO label:** trace what the Sound page reads for the output mode and
-   feed it stereo.
-4. **#3, scoreboard overlap:** compare with console footage first.
+1. **#1 and #2, spawn map and radar:** the minimap is never loaded, so this is
+   a feature to build (a native minimap), not a renderer fix. See below.
+2. **#7, [ART] band:** fixed (override 803AE054).
+3. **#5, MONO label:** fixed (override 800D86E8). The toggle is display only on
+   the Wii: the output is the system setting (SYSCONF `IPL.SND`, stereo).
+4. **#3, scoreboard overlap:** fixed (override 80287608).
 5. **#4 and #8:** check against the console; leave them if they are original.
 
 Cheap fixes done in this pass: #10 (hint glyph). The rest need investigation

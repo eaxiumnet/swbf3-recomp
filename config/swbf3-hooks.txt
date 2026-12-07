@@ -30,8 +30,11 @@ GXCopyDisp                   # a frame's end: the previous matrices' frame count
 804B188C   # MEMAllocFromExpHeapEx: the same
 80485634   # OSSetPeriodicAlarm: the Remote speaker alarm is never armed; SWBF3_ALARMLOG
 80463AC8   # the Remote speaker alarm handler: a no-op (src/swbf3_layer.cpp)
+8048ACA4   # __OSDispatchInterrupt: the OS handler tables (80003000..800030C0) are checked first (src/swbf3_layer.cpp)
 8014FC04   # melee_component_bf::vf43: W8, the hero moves relative to facing (src/swbf3_layer.cpp)
 803067F8   # hint glyph writer: the hero prompt's glyph (src/swbf3_layer.cpp)
+803AE054   # debug text overlay: the [ART] lines' box is not drawn (src/swbf3_layer.cpp)
+800D86E8   # Sound Setup page callback: OUTPUT shows STEREO (src/swbf3_layer.cpp)
 804A3CBC   # DVDReadPrio: P2 native disc read (src/swbf3_layer.cpp)
 803F0A70   # hwStreamReadAsync: P2 native stream read
 8005942C                     # AIGroupBF::sub_8005942C: route-chain copy; bounded (docs/fixes.md #1)
@@ -53,3 +56,5 @@ GXCopyDisp                   # a frame's end: the previous matrices' frame count
 80046B0C   # team entity query: team_query_guard (empty iterator for team > 1 at 8021260C / 8001A198)
 8009B850   # CInSpaceSpawnMgr::CreateVehicleInSpace: space_spawn_guard
 801E028C   # vehicle template lookup: space_spawn_guard (only at 8009BAE8, inside 8009B850)
+803AFB60   # fontDraw: SWBF3_FONTLOG text trace (src/swbf3_layer.cpp)
+80287608   # CGuiMenuTextBox::Render: the scoreboard's two "Hold" boxes are not drawn

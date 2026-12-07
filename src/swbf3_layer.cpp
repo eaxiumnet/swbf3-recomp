@@ -34,7 +34,8 @@ bool video_wants_motion();     // src/render/video.cpp: the R3 hooks feed only a
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
     o_alloc, o_expalloc, o_periodic, o_explosion, o_effect_slot, o_effect_spawn, o_flak_tick, o_dist2, o_attack, o_approach, o_lead, o_fire,
-    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read, o_team_query, o_space_spawn, o_vehicle_tpl;
+    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read, o_team_query, o_space_spawn, o_vehicle_tpl,
+    o_dispatch, o_sound_page, o_textbox, o_debug_text;
 uint32_t g_missile_st = 0; bool g_missile_set = false; float g_missile_val = 0;   // ai_pilot_missiles
 std::map<uint32_t, double> g_missile_last;   // pilot state -> time of its last secondary
 double now_s() { static auto t0 = std::chrono::steady_clock::now(); return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
@@ -502,33 +503,37 @@ void mem_watch() {
     }
 }
 
-// SWBF3_WATCH=LO:HI (guest hex): log each new writing instruction into [LO, HI) with the
+// SWBF3_WATCH=LO:HI[,LO:HI...] (guest hex, up to 4 ranges): log each new writing instruction into one with the
 // guest backtrace and the host RIP. The host page(s) are made read-only; a
 // write faults, is logged, and is let through by single-stepping it with the
 // page writable (another thread's write in that one instruction slips by).
 #ifdef _WIN32
-uint32_t g_watch_lo, g_watch_hi;
-uintptr_t g_watch_page0, g_watch_pages;
-thread_local bool t_watch_rearm;
-void watch_protect(DWORD prot) { DWORD old; VirtualProtect((void*)g_watch_page0, g_watch_pages, prot, &old); }
+struct WatchRange { uint32_t lo, hi; uintptr_t page0, pages; };
+WatchRange g_watch[4];
+int g_nwatch = 0;
+thread_local int t_watch_rearm = -1;
+void watch_protect(const WatchRange& w, DWORD prot) { DWORD old; VirtualProtect((void*)w.page0, w.pages, prot, &old); }
 LONG WINAPI watch_handler(EXCEPTION_POINTERS* ep) {
     const EXCEPTION_RECORD* r = ep->ExceptionRecord;
-    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_watch_rearm) {
-        t_watch_rearm = false;
-        watch_protect(PAGE_READONLY);
+    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_watch_rearm >= 0) {
+        watch_protect(g_watch[t_watch_rearm], PAGE_READONLY);
+        t_watch_rearm = -1;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 || !r->ExceptionInformation[0])
         return EXCEPTION_CONTINUE_SEARCH;
     uintptr_t a = (uintptr_t)r->ExceptionInformation[1];
-    if (a < g_watch_page0 || a - g_watch_page0 >= g_watch_pages) return EXCEPTION_CONTINUE_SEARCH;
+    int wi = 0;
+    while (wi < g_nwatch && (a < g_watch[wi].page0 || a - g_watch[wi].page0 >= g_watch[wi].pages)) ++wi;
+    if (wi == g_nwatch) return EXCEPTION_CONTINUE_SEARCH;
+    const WatchRange& w = g_watch[wi];
     uint32_t g = (uint32_t)(a - (uintptr_t)g_mem);
     static std::mutex mu;
     static std::vector<DWORD64> seen;                 // one report per writing instruction
     bool report = false;
-    if (g >= g_watch_lo && g < g_watch_hi) {
+    if (g >= w.lo && g < w.hi) {
         std::lock_guard<std::mutex> lk(mu);
-        if (seen.size() < 32 && std::find(seen.begin(), seen.end(), ep->ContextRecord->Rip) == seen.end()) {
+        if (seen.size() < 64 && std::find(seen.begin(), seen.end(), ep->ContextRecord->Rip) == seen.end()) {
             seen.push_back(ep->ContextRecord->Rip);
             report = true;
         }
@@ -538,18 +543,24 @@ LONG WINAPI watch_handler(EXCEPTION_POINTERS* ep) {
                (unsigned long long)(ep->ContextRecord->Rip - (uintptr_t)GetModuleHandleA(nullptr)));
         if (t_ppc) rt_backtrace(*t_ppc, stderr, 12);
     }
-    watch_protect(PAGE_READWRITE);
-    t_watch_rearm = true;
+    watch_protect(w, PAGE_READWRITE);
+    t_watch_rearm = wi;
     ep->ContextRecord->EFlags |= 0x100;          // trap after this one store
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 void write_watch(const char* spec) {
-    if (std::sscanf(spec, "%x:%x", &g_watch_lo, &g_watch_hi) != 2 || g_watch_hi <= g_watch_lo) { rt_log("watch: bad SWBF3_WATCH"); return; }
-    g_watch_page0 = ((uintptr_t)g_mem + g_watch_lo) & ~(uintptr_t)0xFFF;
-    g_watch_pages = (((uintptr_t)g_mem + g_watch_hi + 0xFFF) & ~(uintptr_t)0xFFF) - g_watch_page0;
+    for (const char* p = spec; p && *p && g_nwatch < 4; p = std::strchr(p, ',') ? std::strchr(p, ',') + 1 : nullptr) {
+        WatchRange& w = g_watch[g_nwatch];
+        if (std::sscanf(p, "%x:%x", &w.lo, &w.hi) != 2 || w.hi <= w.lo) { rt_log("watch: bad SWBF3_WATCH"); return; }
+        w.page0 = ((uintptr_t)g_mem + w.lo) & ~(uintptr_t)0xFFF;
+        w.pages = (((uintptr_t)g_mem + w.hi + 0xFFF) & ~(uintptr_t)0xFFF) - w.page0;
+        ++g_nwatch;
+    }
     AddVectoredExceptionHandler(1, watch_handler);
-    watch_protect(PAGE_READONLY);
-    rt_log("watch: writes to %08X..%08X", g_watch_lo, g_watch_hi);
+    for (int i = 0; i < g_nwatch; ++i) {
+        watch_protect(g_watch[i], PAGE_READONLY);
+        rt_log("watch: writes to %08X..%08X", g_watch[i].lo, g_watch[i].hi);
+    }
 }
 #else
 void write_watch(const char*) { rt_log("watch: Windows only"); }
@@ -681,6 +692,35 @@ void install() {
         o_periodic(c);
     });
     rt_override(0x80463AC8, "Remote speaker alarm handler (a no-op: second line, the alarm is never armed)", [](PPCContext&) {});
+    // The OS handler tables in low memory: OSExceptionTable (80003000, 16
+    // entries) and __OSInterruptHandlerTable (80003040, 32). On the other port
+    // long matches clobbered entries with data ("OS callback pointer overwritten
+    // with data", 0.5.0 spec). Before each interrupt dispatch every non-zero
+    // entry must be a guest function; one that is not is logged (the first time
+    // with the 256 bytes at 80003000; SWBF3_WATCH=80003000:80003100 names the
+    // writer) and put back to its last good value (0 if it never had one).
+    // 800030C0.. is OS data, not pointers: not checked. Idea credit: SWBF3-PC
+    // 0.5.0 spec; our code.
+    o_dispatch = rt_override(0x8048ACA4, "__OSDispatchInterrupt (handler tables checked first)", [](PPCContext& c) {
+        static uint32_t good[48];
+        for (int i = 0; i < 48; ++i) {
+            uint32_t at = 0x80003000 + 4 * i, h = ld32(at);
+            if (!h || ppc_lookup(h)) { good[i] = h; continue; }
+            static bool said = false;
+            rt_log("os: handler table entry %08X = %08X is not a guest function: restored to %08X", at, h, good[i]);
+            if (!said) {
+                said = true;
+                for (uint32_t r = 0; r < 0x100; r += 32) {
+                    char line[128];
+                    int n = std::snprintf(line, sizeof line, "  %08X:", 0x80003000 + r);
+                    for (uint32_t k = 0; k < 32; k += 4) n += std::snprintf(line + n, sizeof line - n, " %08X", ld32(0x80003000 + r + k));
+                    rt_log("%s", line);
+                }
+            }
+            st32(at, good[i]);
+        }
+        o_dispatch(c);
+    });
     // W8: a saber hero on foot ran the way the stick pointed when it was
     // pressed, not where the camera faces. melee_component_bf::vf43 (8014FC04,
     // (this, out vec2)) builds the hero's move: locked on (8006B460), the
@@ -714,6 +754,20 @@ void install() {
             static bool said = false;
             if (!said) { said = true; rt_log("hint: [holocronSwitcherOn] -> %s", c.r[3] ? "the 1 button's glyph" : "still nothing"); }
         }
+    });
+    // Sound Setup's OUTPUT row (docs/qa_menus.md #5): the page callback
+    // 800D86E8 (this, event) fills its widgets on event 4 (+0x134 of the
+    // event) but never sets the toggle comm_MC_tggl21 (MONO/STEREO/5.1); on
+    // save it looks the toggle up and drops it. The Wii's output is the
+    // system setting (SYSCONF IPL.SND, stereo), so after the fill the toggle
+    // shows entry 1, STEREO, through the same setter (80118F78 name, index).
+    o_sound_page = rt_override(0x800D86E8, "Sound Setup page callback (OUTPUT shows STEREO)", [](PPCContext& c) {
+        uint32_t event = ld32(c.r[4] + 0x134), lr = c.lr;
+        o_sound_page(c);
+        if (event != 4) return;
+        c.r[3] = 0x8066B470; c.r[4] = 1;   // "comm_MC_tggl21", STEREO
+        ppc_lookup(0x80118F78)(c);
+        c.lr = lr;
     });
     // Engine plan P2: native disc reads. The engine reads through its own thin
     // layer (hwFileRead -> DVDReadPrio, hwStreamReadAsync -> DVDReadAsyncPrio,
@@ -827,6 +881,13 @@ void install() {
     // data is short (the shipped frontend, some maps): artists' debug text.
     // Emptied (SWBF3_ART_WARNINGS=1 keeps them).
     if (!std::getenv("SWBF3_ART_WARNINGS")) { st8(0x80702D18, 0); st8(0x80702D30, 0); }
+    // The [ART] band (docs/qa_menus.md #7): the debug text overlay (803AE054,
+    // from engineTick through 80380A28) still draws each line's 20 % black box
+    // with the text emptied. It is not drawn (SWBF3_ART_WARNINGS=1 draws it).
+    o_debug_text = rt_override(0x803AE054, "debug text overlay (the [ART] lines' box is not drawn)", [](PPCContext& c) {
+        static const bool keep = std::getenv("SWBF3_ART_WARNINGS");
+        if (keep) o_debug_text(c);
+    });
     // KPADRead's body strides its samples by 0x84 (mulli r5, r30, 0x84 at
     // 804D1958): the Aug 2007 KPAD's KPADStatus.
     wpad_set_kpad_status_size(0x84);
@@ -875,6 +936,29 @@ void install() {
     o_scoreboard = rt_override(0x8018BB54, "create_GUI_Menu_Scoreboard_BF", [](PPCContext& c) {
         if (std::getenv("SWBF3_FIXLOG")) rt_log("fix: GUI_Menu_Scoreboard_BF created");
         o_scoreboard(c);
+    });
+    // SWBF3_FONTLOG=1: each text fontDraw (803AFB60) draws, once per (text, three callers), so a
+    // stray label can be traced to its widget (docs/qa_menus.md #3).
+    if (std::getenv("SWBF3_FONTLOG")) {
+        static PPCFunc o_font = rt_override(0x803AFB60, "fontDraw (SWBF3_FONTLOG)", [](PPCContext& c) {
+            static std::set<std::string> seen;
+            std::string s; uint32_t a = c.r[3];
+            bool wide = a && ld8(a) == 0 && ld8(a + 1);
+            for (int i = 0; a && i < 64; ++i) { uint32_t ch = wide ? ld16(a + 2 * i) : ld8(a + i); if (!ch) break; s += ch < 128 ? (char)ch : '?'; }
+            uint32_t f1 = ld32(c.r[1]), f2 = f1 ? ld32(f1) : 0;
+            char k[160]; std::snprintf(k, sizeof k, "%08X %08X %08X flags %X '%s'", c.lr, f1 ? ld32(f1 + 4) : 0, f2 ? ld32(f2 + 4) : 0, c.r[4], s.c_str());
+            if (seen.insert(k).second) rt_log("font: %s", k);
+            o_font(c);
+        });
+    }
+    // Scoreboard "Hold" (docs/qa_menus.md #3): the pause scoreboard's layout (ingame.war) has two
+    // text boxes, ingm_DC_text22/23, whose only text is STR_HOLD ("Hold"); nothing sets or hides
+    // them, so they draw over the team tab headers ("Hold" over "Republic", a clipped "OLD" on the
+    // right). CGuiMenuTextBox::Render (this; the box's name inline at +0x60) skips those two.
+    o_textbox = rt_override(0x80287608, "CGuiMenuTextBox::Render (the scoreboard's two \"Hold\" boxes are not drawn)", [](PPCContext& c) {
+        std::string name = guest_str(c.r[3] + 0x60);
+        if (name == "ingm_DC_text22" || name == "ingm_DC_text23") return;
+        o_textbox(c);
     });
 
     // docs/fixes.md #5 bot probe (SWBF3_BOTDUMP=1: hex dumps of the first brains).
