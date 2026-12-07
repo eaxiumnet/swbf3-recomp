@@ -418,4 +418,8 @@ each new writing instruction is logged with its guest backtrace and host
 RIP, e.g. `SWBF3_WATCH=80003000:80003100`.
 
 Status: GL smoke passes with it on (2026-12-07, `runtime` branch). A
-20-minute match with the watch on the tables: pending.
+15-minute match with the watch on the tables: 32 writes to 80003000-80003038,
+all from `OSExceptionInit`/`OSInit` at boot (the game's own handler
+registration), and no bad entry was ever seen, so nothing was restored. The
+guard is therefore validated as harmless; whether the corruption ever happens
+on this game is still unproven (the other port saw it).
