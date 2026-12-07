@@ -34,7 +34,7 @@ bool video_wants_motion();     // src/render/video.cpp: the R3 hooks feed only a
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
     o_alloc, o_expalloc, o_periodic, o_explosion, o_effect_slot, o_effect_spawn, o_flak_tick, o_dist2, o_attack, o_approach, o_lead, o_fire,
-    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read, o_dispatch;
+    o_melee_move, o_rule_button, o_dvd_read_prio, o_stream_read, o_dispatch, o_sound_page;
 uint32_t g_missile_st = 0; bool g_missile_set = false; float g_missile_val = 0;   // ai_pilot_missiles
 std::map<uint32_t, double> g_missile_last;   // pilot state -> time of its last secondary
 double now_s() { static auto t0 = std::chrono::steady_clock::now(); return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
@@ -753,6 +753,20 @@ void install() {
             static bool said = false;
             if (!said) { said = true; rt_log("hint: [holocronSwitcherOn] -> %s", c.r[3] ? "the 1 button's glyph" : "still nothing"); }
         }
+    });
+    // Sound Setup's OUTPUT row (docs/qa_menus.md #5): the page callback
+    // 800D86E8 (this, event) fills its widgets on event 4 (+0x134 of the
+    // event) but never sets the toggle comm_MC_tggl21 (MONO/STEREO/5.1); on
+    // save it looks the toggle up and drops it. The Wii's output is the
+    // system setting (SYSCONF IPL.SND, stereo), so after the fill the toggle
+    // shows entry 1, STEREO, through the same setter (80118F78 name, index).
+    o_sound_page = rt_override(0x800D86E8, "Sound Setup page callback (OUTPUT shows STEREO)", [](PPCContext& c) {
+        uint32_t event = ld32(c.r[4] + 0x134), lr = c.lr;
+        o_sound_page(c);
+        if (event != 4) return;
+        c.r[3] = 0x8066B470; c.r[4] = 1;   // "comm_MC_tggl21", STEREO
+        ppc_lookup(0x80118F78)(c);
+        c.lr = lr;
     });
     // Engine plan P2: native disc reads. The engine reads through its own thin
     // layer (hwFileRead -> DVDReadPrio, hwStreamReadAsync -> DVDReadAsyncPrio,
