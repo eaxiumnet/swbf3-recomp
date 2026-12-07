@@ -8,10 +8,6 @@ DVDConvertPathToEntrynum     # logged with SWBF3_DVDLOG=1 (path -> entry), then 
 resRelocateFile              # logged with SWBF3_RESLOG=1
 fileRead                     # logged with SWBF3_RESLOG=1
 hwGpuHangCheck               # logged when it would reset GX (SWBF3_GPWATCH=1)
-8005942C                     # AIGroupBF::sub_8005942C: route-chain copy; bounded (docs/fixes.md #1)
-8018BB54                     # create_GUI_Menu_Scoreboard_BF: logged with SWBF3_FIXLOG=1
-8000772C                     # AI brain SetLabel(fmt, ...): bot probe (docs/fixes.md #5)
-800889BC                     # GC battle-result handler: one move each (docs/fixes.md W15)
 __AXOutInitDSP               # native AX (src/swbf3_audio.cpp): no DSP task to boot
 DSPSendMailToDSP             # native AX: the command list is mixed here instead of by the DSP model
 AXAcquireVoice               # SWBF3_AUDIOLOG=1: voices in use, refusals
@@ -25,13 +21,19 @@ MIXInit                      # A1: its table is sized for the voice count
 80468248   # inputHW_PollControllers: wraps the poll for those
 8046AF8C   # inputHW_MotionQueryB: Nunchuk rolls from PC actions
 803AAE2C   # inputButtonPressed: SWBF3_INPUTLOG
+803A3134   # memAlloc's allocator: log a failed allocation (src/swbf3_layer.cpp)
+804B188C   # MEMAllocFromExpHeapEx: the same
+80485634   # OSSetPeriodicAlarm: the Remote speaker alarm is never armed; SWBF3_ALARMLOG
+80463AC8   # the Remote speaker alarm handler: a no-op (src/swbf3_layer.cpp)
+8014FC04   # melee_component_bf::vf43: W8, the hero moves relative to facing (src/swbf3_layer.cpp)
+8030676C   # GetButtonNumFromRuleName: the hero prompt's glyph (src/swbf3_layer.cpp)
+8005942C                     # AIGroupBF::sub_8005942C: route-chain copy; bounded (docs/fixes.md #1)
+8018BB54                     # create_GUI_Menu_Scoreboard_BF: logged with SWBF3_FIXLOG=1
+8000772C                     # AI brain SetLabel(fmt, ...): bot probe (docs/fixes.md #5)
+800889BC                     # GC battle-result handler: one move each (docs/fixes.md W15)
 # gameplay fixes from the 0.4.3 backlog (docs/fixes.md); each is switched in config/overrides.txt
 803871C8   # 4x4 point transform: ai_flying_sidestep (only at two call sites in 8004A2B4)
 800DEC24   # effect spawn by name (mgr, name, ...) -> handle: SWBF3_FXLOG (the W1 check, docs/fixes.md)
-803A3134   # memAlloc's allocator: log a failed allocation (src/swbf3_layer.cpp)
-804B188C   # MEMAllocFromExpHeapEx: the same
-80485634   # OSSetPeriodicAlarm: SWBF3_ALARMLOG
-80463AC8   # the Remote speaker alarm handler: skipped (src/swbf3_layer.cpp)
 802E0C68   # CExplosionMgr::NewExplosion: explosion_effect_guard (an effect index with no template)
 800F66F8   # effect template slot: explosion_effect_guard (with 802E0C68)
 800F649C   # effect spawn: explosion_effect_guard (with 802E0C68)

@@ -21,11 +21,14 @@ Stick Left  = A
 Stick Right = D
 Walk        = Left Alt
 # PC actions for the game's motion inputs (src/swbf3_layer.cpp, docs/controls.md):
-# twist the Remote + Nunchuk (flight banking, zoom level), roll (Action 1 + WASD), throw (Action 2)
+# twist the Remote + Nunchuk (flight banking, zoom level), roll (Action 1 + WASD), throw (Action 2),
+# Nunchuk flick right (Action 3: saber spin clockwise) and left (Action 4: spin counter-clockwise, drop item)
 Twist Left  = Z
 Twist Right = C
 Action 1    = R
 Action 2    = G
+Action 3    = T
+Action 4    = B
 
 [Classic Controller]
 # No keys here: a gamepad (seen as a Classic Controller) is played as the

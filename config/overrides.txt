@@ -16,9 +16,12 @@
 80468248=on   # inputHW_PollControllers: wrapped to time the PC motion pulses
 8046AEE4=on   # inputHW_MotionQueryA: rolls and sword slices from PC actions
 8046AF8C=on   # inputHW_MotionQueryB: dodge / barrel rolls from PC actions
+80485634=on   # OSSetPeriodicAlarm: the Remote speaker alarm (150 Hz) is never armed
+80463AC8=on   # the Remote speaker alarm handler: a no-op (second line)
+8014FC04=on   # W8: a saber hero on foot moves relative to its facing (locked on still circles)
+8030676C=on   # the hero prompt's [holocronSwitcherOn] glyph shows the Wii's 1 button
 # Gameplay fixes (docs/fixes.md)
 803871C8=on   # ai_flying_sidestep (W2): rotation only for the pilot side-step way at 8004A470/8004A544
-80463AC8=on   # the Remote speaker alarm (150 Hz): skipped, there is no speaker
 802E0C68=on   # explosion_effect_guard: skip NewExplosion's first effect when its index is -1 (defensive; see docs/fixes.md)
 800F1DF4=off  # flak_bolts_hit: a flak bolt closing on a ship does not burst inside its 12 m fuse (with 80006EC0)
 8003B854=off  # ai_pilot_missiles: AI pilots fire secondaries in attacks, at most every 45 s each (with 8001DBD8, 80044F18, 80041CA8)

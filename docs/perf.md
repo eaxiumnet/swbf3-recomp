@@ -1,0 +1,114 @@
+# Performance: compiler flags, harness, profile
+
+Measured 2026-12-07 on the dev box (16 cores, AMD RX 7900 XTX, MinGW-w64 g++ 16.1, wiikit 1280x720, audio on).
+The box is shared with other agents building and running the game, so every number below is noisy
+(single runs vary by up to 25 %); read the medians, not single runs.
+
+## Harness
+
+`tools/autotest/bf3auto.py` (gym shape: `WiiEnv.reset(script)` / `step(seconds)` / `close()`), `matrix.py`
+(builds x runs table), `profile.py` (sampler output to names). Per run it makes a folder under
+`SWBF3_work/recomp/autotest/<run>/` (outside git): own cwd, junction to the read-only `extract`, copy of the base
+NAND with the profile, a warm shader cache; log with timestamps, `result.json`, optional frame dumps, `gdb.txt`
+(all host thread stacks) when the renderer is silent for 20 s, and the exit code on a crash. It sets
+`SWBF3_SCRIPT` (scripted Remote input), `WIIKIT_PERF=1` (wiikit's `perf:` line) and the new `SWBF3_STATS=1`
+(layer: per-second CPU time of the busiest host threads, stdout unbuffered so game prints keep their time).
+Flags come from the log: title (`STR_NET_LAN`), menu (profile read), match (second `[FRAMERATE] Averages have
+been reset` = level loaded). `py -3 tools/autotest/bf3auto.py selftest` checks the parsers.
+
+The scripted match is **Instant Action, Tatooine, Conquest, full battlefront** (menus `TATOOINE` in
+`bf3auto.py`); Instant Play picks a random map and is not used. The player stands idle (A presses only), bots
+fight. fps is the median of the `perf:` lines from 40 s after the level is up to second 185.
+The script is open loop (fixed times), so a slow menu step occasionally desyncs it: 2 of 17 runs never got
+into the match (counted as flakes, not as results). A state-gated script (wait for a log flag, then press) is the
+fix if this matters.
+
+## Build and match results (median of runs)
+
+| Build | Flags | Clean build | wiiboot.exe | Title boot | Match fps (frame ms) | Runs (fps) |
+|---|---|---|---|---|---|---|
+| o1 (was the default) | `-O1` | 1 min 44 s | 48.1 MB | 9.7 s | 37.9 (26.4) | 40.0 37.9 36.5 |
+| o2 | `-O2` | 2 min 28 s | 51.6 MB | 12.9 s | 40.9 (24.4) | 34.9 40.9 43.0 |
+| **o3 (new default)** | `-O3` | 2 min 49 s | 66.0 MB | 10.4 s | **46.5** (21.5) | 49.9 44.5 51.4 46.5 37.9 |
+| o2 + LTO | `-O2 -flto=auto` | 20 min 46 s | 44.0 MB | 10.2 s | 43.0 (23.4) | 42.5 43.5 (1 flake) |
+| o2 + PGO | `-O2 -fprofile-use` | about 4 min + 2 min 35 s instrumented build + 4.5 min training run | 38.1 MB | 11.0 s | 45.4 (19.3 to 28.7) | 51.8 53.0 34.9 39.0 (1 flake) |
+
+* Title boot time (about 10 s) is I/O and driver bound, not CPU bound: no flag changes it beyond noise.
+* The match is capped at 60 fps by VI pacing; the Tatooine battle sits at 35 to 55, so flags show up there.
+* -O3 is about +23 % fps over the old -O1 and +14 % over -O2. PGO is on par with -O3 within the noise (best single
+  runs 53 fps vs 51 fps) and costs a three-step build, so it is not worth it yet. LTO is slow to link (21 to 26 min)
+  and only +5 % over -O2 here. Neither of the two earned a place over plain -O3.
+* **Recommendation: -O3**, set as the CMake default (`SWBF3_OPT`, `-DSWBF3_OPT=-O1` reproduces the old build).
+  3 of 3 boots to the title and 5 of 5 matches ran without a hang or crash at -O3. Costs: 66 MB exe (vs 48 MB)
+  and 20 s more build time than -O2.
+* clang / clang-cl: not testable. The VS 2022 BuildTools and VS 18 Community installs here carry only
+  `clang-format` and `clang-tidy` (no `clang.exe`, `clang-cl.exe`, `lld`), and nothing may be installed.
+  (An MSVC build also needs the MSVC SDL3 package, which `deps/` does not have.)
+* GCC LTO needs `gcc-ar`/`gcc-ranlib` as `CMAKE_AR`/`CMAKE_RANLIB` and no `-Wa,-mbig-obj` (the LTO plugin cannot
+  read big-obj COFF: "COFF object format mismatch"); `SWBF3_LTO=ON` handles the second part in CMake.
+* PGO recipe (`SWBF3_PGO`): configure with `-DSWBF3_PGO=gen`, build, run the scripted match with
+  `SWBF3_PGO_DUMP=<seconds>` (the runtime ends with `_Exit`, so the layer calls `__gcov_dump` by hand), then
+  `cmake -DSWBF3_PGO=use` in the same folder and build again. 214 `.gcda` files, 5.4 MB, from one Tatooine match
+  (the instrumented game runs about 2x slow; the training script is stretched accordingly).
+
+## 20-minute match (frame-time growth)
+
+`WiiEnv.reset(TATOOINE, 1500)`, then `drift()` (median frame ms per minute; last 5 minutes against the first 5).
+On -O3, 24 minutes of match: the per-minute medians run 17 to 33 ms with no trend (25.0, 21.1, 21.5, 25.7, 31.3,
+23.4 ... 18.9, 17.3, 18.2 ... 22.3, 23.3, 33.3, 25.0, 22.3, 18.8, 18.1, 24.4), growth -12.9 %. So the grenade-light
+effect leak of the PC port's 0.4.3 notes is **not confirmed on this build**: the scripted player never throws a
+grenade (and the battle itself swings the frame time by +-30 %, larger than the 10 % to find). To test it the
+script needs grenade throws and a quieter scene (a fixed bot count); `drift()` is ready for that.
+
+## Where the game thread spends its time (sampled)
+
+`WIIKIT_PROFILE=1` (wiikit's sampler: about 1000 stops/s of the running guest thread; costs about 2x speed, so
+so the script times are stretched: `bf3auto.py run --stretch 2 --env WIIKIT_PROFILE=1 --secs 330`) on -O3, in the match (34,646
+samples, address-aggregated per 16 bytes, only the top 80 addresses per 10 s window are printed by the sampler):
+
+| Share | Where |
+|---|---|
+| 23.5 % | `decode_vertices` (wiikit GX vertex decode, on the game thread) |
+| 22.7 % | `bind_map` (wiikit GX state / bind) |
+| 14 % | `parse` (GX command parser), 3.3 % `grow`, 2.4 % `gx_pipe_burst` |
+| 5.3 % + 1.5 % | `psq_load` / `psq_store` (paired singles) |
+| 4.5 % | `ppc_call_indirect` |
+| 3.4 % + 2.4 % | `ppc_mmio_write` |
+| under 3 % | all recompiled guest functions together |
+
+In the menus the picture is different (31 % `ppc_timebase`, 5 % `hwGetTimeSeconds`): the game busy-waits on the
+time base, which is why the busiest thread always shows about 1000 ms CPU per second; CPU time is not a headroom
+measure, fps is. The game thread's own work in a match is the runtime's GX path, not guest code: optimising guest
+functions (or the compiler flags for them) has little to gain; moving vertex decode and state binding off the game
+thread or speeding them up is where the frame time is.
+
+Top recompiled guest functions in the match (samples, share of all samples; -O3 inlines callees, so these are the
+outermost functions only):
+
+```
+ 179 0.5%  805EC548 hkpContinuousSimulation::m_805EC548
+ 150 0.4%  800071C4 sub_800071C4
+ 129 0.4%  803845C4 sub_803845C4
+  94 0.3%  80004000 sceneDescriptorSetFromPtr
+  83 0.2%  802F8708 havok_physics_mgr::sub_802F8708
+  73 0.2%  8000E70C simple_activate_component::sub_8000E70C
+  62 0.2%  803EC8A4 texHW::calls_hwStreamIsReady_hwStreamClose_803EC8A4
+  57 0.2%  80006F00 sub_80006F00
+  29 0.1%  801D1768 CHoverVehiclePhysicsComponentBF::sub_801D1768
+  25 0.1%  80007B8C navmeshResolveNode
+  19 0.1%  80598F8C hkpEntity::m_80598F8C
+  19 0.1%  8047DBE8 msl::sub_8047DBE8
+  18 0.1%  80574934 CHavokPhysicsMgr::sub_80574934
+  16 0.0%  80558E24 hkpBvTreeAgent::m_80558E24
+  13 0.0%  8031AC68 sound_event_mgr::vf11
+   8 0.0%  800089C8 sub_800089C8
+   8 0.0%  803BEDEC sub_803BEDEC (used by font)
+   7 0.0%  8046E7E8 ?
+   7 0.0%  800608F8 sub_800608F8
+   7 0.0%  80008A30 sub_80008A30
+   7 0.0%  805D7D40 hkAgent1nMachine_Process
+   6 0.0%  803930C8 CLoadingScene::sub_803930C8
+```
+
+Only 22 guest functions appear at all (the list is cut by the sampler's top-80-addresses rule and by the small
+share). `py -3 tools/autotest/profile.py <run> <exe> --guest --top 30` makes the list.

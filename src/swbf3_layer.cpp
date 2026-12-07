@@ -2,6 +2,10 @@
 // Linked into wiiboot; what only this game needs goes here. Hooked names are
 // listed in config/swbf3-hooks.txt (the recompiler gives each a slot).
 #include "rt.h"
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 #include "video.h"
 #include <cstring>
 #include <cstdlib>
@@ -10,14 +14,23 @@
 #include <chrono>
 #include <atomic>
 #include <cmath>
+#include <functional>
 #include <map>
-#include <set>
+#ifdef _WIN32
+#include <windows.h>
+#include <tlhelp32.h>
+#endif
+#include <mutex>
 #include <vector>
+#include <algorithm>
+
+#include <set>
 #include <cstdio>
 
 namespace {
 PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn,
-    o_alloc, o_expalloc, o_periodic, o_explosion, o_effect_slot, o_effect_spawn, o_flak_tick, o_dist2, o_attack, o_approach, o_lead, o_fire;
+    o_alloc, o_expalloc, o_periodic, o_explosion, o_effect_slot, o_effect_spawn, o_flak_tick, o_dist2, o_attack, o_approach, o_lead, o_fire,
+    o_melee_move, o_rule_button;
 uint32_t g_missile_st = 0; bool g_missile_set = false; float g_missile_val = 0;   // ai_pilot_missiles
 std::map<uint32_t, double> g_missile_last;   // pilot state -> time of its last secondary
 double now_s() { static auto t0 = std::chrono::steady_clock::now(); return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
@@ -99,6 +112,43 @@ void gp_watch() {
                ppc_mmio_read(0xCC00003A, 2), ppc_mmio_read(0xCC000038, 2), ppc_mmio_read(0xCC000036, 2),
                ppc_mmio_read(0xCC000034, 2), s.c_str());
     }
+}
+
+// SWBF3_STATS=1: once a second, "stats: t=S cpu=MS threads=TID:MS,..." with
+// the CPU time each host thread of this process used in that second (the top
+// four): the busiest is the game's guest thread, the main thread the
+// renderer. tools/autotest reads it with the "perf:" lines (WIIKIT_PERF=1).
+// stdout goes unbuffered so that the game's own prints keep their timing.
+void stats_main() {
+#ifdef _WIN32
+    auto q = [](FILETIME f) { return ((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime) / 10000; };
+    std::map<DWORD, uint64_t> last;
+    auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        std::map<DWORD, uint64_t> now;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 e{sizeof e};
+        for (bool ok = snap != INVALID_HANDLE_VALUE && Thread32First(snap, &e); ok; ok = Thread32Next(snap, &e)) {
+            if (e.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, e.th32ThreadID)) {
+                FILETIME c, x, k, u;
+                if (GetThreadTimes(h, &c, &x, &k, &u)) now[e.th32ThreadID] = q(k) + q(u);
+                CloseHandle(h);
+            }
+        }
+        if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+        std::multimap<uint64_t, DWORD, std::greater<>> top;
+        uint64_t sum = 0;
+        for (auto& [id, t] : now) { uint64_t d = t - last[id]; sum += d; top.insert({d, id}); }
+        last = now;
+        std::string s;
+        int n = 0;
+        for (auto& [d, id] : top) { if (n++ == 4) break; s += (n > 1 ? "," : "") + std::to_string(id) + ":" + std::to_string(d); }
+        rt_log("stats: t=%.0f cpu=%llu threads=%s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+               (unsigned long long)sum, s.c_str());
+    }
+#endif
 }
 
 // SWBF3_SCRIPT="T:BUTTONS[@X,Y][:HOLD];...": at T seconds after start, hold
@@ -189,7 +239,11 @@ void motion_main() {
         auto now = std::chrono::steady_clock::now();
         if ((p.actions & 1) && !(last.actions & 1)) roll_toward(p.sx, p.sy);
         if ((p.actions & 2) && !(last.actions & 2)) pulse(kNunchuk, kDown);   // THROW (and DOWN)
-        if (p.pointer && last.pointer && (p.buttons & 0x0400) && now > cool) {
+        // Nunchuk flicks: right = saber spin clockwise; left = spin counter-clockwise, drop a carried item
+        if ((p.actions & 4) && !(last.actions & 4)) pulse(kNunchuk, kRight);
+        if ((p.actions & 8) && !(last.actions & 8)) pulse(kNunchuk, kLeft);
+        // a swing with B (attack) or C (the Jedi's force-power mode) held
+        if (p.pointer && last.pointer && (p.buttons & 0x4400) && now > cool) {
             float dx = p.x - last.x, dy = p.y - last.y;        // per 8 ms; 0.06 = a quarter screen in 33 ms
             if (std::hypot(dx, dy) > 0.06f) {
                 pulse(kRemote, direction(dx, -dy));             // pointer y grows downwards
@@ -198,6 +252,28 @@ void motion_main() {
             }
         }
         last = p;
+    }
+}
+
+// SWBF3_SCRIPT_FILE=path: closed-loop input. Every line the file gains is a step "BUTTONS[@X,Y][:HOLD]" run at
+// once (a driver such as tools/autotest watches the log and appends the next press when the screen is ready).
+void script_file_main(std::string path) {
+    size_t done = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) continue;
+        std::string all;
+        char buf[4096];
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) all.append(buf, n);
+        std::fclose(f);
+        size_t end;
+        while ((end = all.find('\n', done)) != std::string::npos) {
+            std::string line = all.substr(done, end - done);
+            done = end + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (!line.empty()) script_main("0:" + line);
+        }
     }
 }
 
@@ -238,7 +314,14 @@ void pad_main() {
             if (!rolled) roll_toward(c.lx, c.ly);
         }
         rolled = roll;
-        float twist = (c.buttons & CL_RIGHT ? 1.0f : 0.0f) - (c.buttons & CL_LEFT ? 1.0f : 0.0f);
+        // B with the D-pad left/right: a Nunchuk flick that way (saber spins, drop item)
+        static uint32_t flicked = 0;
+        uint32_t flick = c.buttons & CL_B ? c.buttons & (CL_LEFT | CL_RIGHT) : 0;
+        if (flick & ~flicked & CL_LEFT) pulse(kNunchuk, kLeft);
+        if (flick & ~flicked & CL_RIGHT) pulse(kNunchuk, kRight);
+        flicked = flick;
+        if (flick) b &= ~(0x0400u | 0x0001u | 0x0002u);
+        float twist = flick ? 0.0f : (c.buttons & CL_RIGHT ? 1.0f : 0.0f) - (c.buttons & CL_LEFT ? 1.0f : 0.0f);
         bool active = c.connected && (b || std::hypot(c.lx, c.ly) > 0 || std::hypot(c.rx, c.ry) > 0);
         auto now = std::chrono::steady_clock::now();
         if (active) last_input = now;
@@ -255,6 +338,27 @@ void pad_main() {
         }
         was = use;
     }
+}
+
+#ifdef SWBF3_PGO_GEN
+extern "C" void __gcov_dump(void);
+#endif
+// SWBF3_MEMSITES=1: bytes asked of memAlloc's allocator per source line (not net of
+// frees), the top 25 every 30 s: what a level load spends the root heap on.
+std::mutex g_sites_mu;
+std::map<std::pair<uint32_t, uint32_t>, std::pair<uint64_t, uint32_t>> g_sites;   // (file ptr, line) -> bytes, count
+void sites_dump() {
+    std::vector<std::pair<uint64_t, std::string>> v;
+    {
+        std::lock_guard<std::mutex> lk(g_sites_mu);
+        for (auto& [k, b] : g_sites) {
+            char buf[200];
+            std::snprintf(buf, sizeof buf, "%s:%u x%u", k.first ? guest_str(k.first).c_str() : "?", k.second, b.second);
+            v.push_back({b.first, buf});
+        }
+    }
+    std::sort(v.rbegin(), v.rend());
+    for (size_t i = 0; i < v.size() && i < 25; ++i) rt_log("memsites: %8llu KB %s", (unsigned long long)(v[i].first >> 10), v[i].second.c_str());
 }
 
 // SWBF3_MEMWATCH=1: every 2 s, the engine's heaps (0x50-byte records at 8082CC98)
@@ -279,7 +383,65 @@ void mem_watch() {
     }
 }
 
+// SWBF3_WATCH=LO:HI (guest hex): log each new writing instruction into [LO, HI) with the
+// guest backtrace and the host RIP. The host page(s) are made read-only; a
+// write faults, is logged, and is let through by single-stepping it with the
+// page writable (another thread's write in that one instruction slips by).
+#ifdef _WIN32
+uint32_t g_watch_lo, g_watch_hi;
+uintptr_t g_watch_page0, g_watch_pages;
+thread_local bool t_watch_rearm;
+void watch_protect(DWORD prot) { DWORD old; VirtualProtect((void*)g_watch_page0, g_watch_pages, prot, &old); }
+LONG WINAPI watch_handler(EXCEPTION_POINTERS* ep) {
+    const EXCEPTION_RECORD* r = ep->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_watch_rearm) {
+        t_watch_rearm = false;
+        watch_protect(PAGE_READONLY);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 || !r->ExceptionInformation[0])
+        return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t a = (uintptr_t)r->ExceptionInformation[1];
+    if (a < g_watch_page0 || a - g_watch_page0 >= g_watch_pages) return EXCEPTION_CONTINUE_SEARCH;
+    uint32_t g = (uint32_t)(a - (uintptr_t)g_mem);
+    static std::mutex mu;
+    static std::vector<DWORD64> seen;                 // one report per writing instruction
+    bool report = false;
+    if (g >= g_watch_lo && g < g_watch_hi) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (seen.size() < 32 && std::find(seen.begin(), seen.end(), ep->ContextRecord->Rip) == seen.end()) {
+            seen.push_back(ep->ContextRecord->Rip);
+            report = true;
+        }
+    }
+    if (report) {
+        rt_log("watch: write at %08X, host rip %p (exe+%llX)", g, (void*)ep->ContextRecord->Rip,
+               (unsigned long long)(ep->ContextRecord->Rip - (uintptr_t)GetModuleHandleA(nullptr)));
+        if (t_ppc) rt_backtrace(*t_ppc, stderr, 12);
+    }
+    watch_protect(PAGE_READWRITE);
+    t_watch_rearm = true;
+    ep->ContextRecord->EFlags |= 0x100;          // trap after this one store
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+void write_watch(const char* spec) {
+    if (std::sscanf(spec, "%x:%x", &g_watch_lo, &g_watch_hi) != 2 || g_watch_hi <= g_watch_lo) { rt_log("watch: bad SWBF3_WATCH"); return; }
+    g_watch_page0 = ((uintptr_t)g_mem + g_watch_lo) & ~(uintptr_t)0xFFF;
+    g_watch_pages = (((uintptr_t)g_mem + g_watch_hi + 0xFFF) & ~(uintptr_t)0xFFF) - g_watch_page0;
+    AddVectoredExceptionHandler(1, watch_handler);
+    watch_protect(PAGE_READONLY);
+    rt_log("watch: writes to %08X..%08X", g_watch_lo, g_watch_hi);
+}
+#else
+void write_watch(const char*) { rt_log("watch: Windows only"); }
+#endif
+
 void install() {
+#ifdef SWBF3_PGO_GEN      // the runtime leaves with _Exit, so write the profile by hand (see CMakeLists SWBF3_PGO)
+    if (const char* s = std::getenv("SWBF3_PGO_DUMP"))
+        std::thread([d = std::atof(s)] { std::this_thread::sleep_for(std::chrono::duration<double>(d)); __gcov_dump(); rt_log("pgo: profile written"); }).detach();
+#endif
+    if (std::getenv("SWBF3_STATS")) { std::setvbuf(stdout, nullptr, _IONBF, 0); std::thread(stats_main).detach(); }
     o_poll = rt_override(0x80468248, "inputHW_PollControllers (+ PC motion pulses)", [](PPCContext& c) {
         // a pulse holds for kHold polls: about 100 ms, as long as a real flick reads
         static uint32_t age[32];
@@ -351,20 +513,57 @@ void install() {
                 pos = end == std::string::npos ? s.size() : end + 1;
             }
         }, std::string(e)).detach();
+    if (const char* f = std::getenv("SWBF3_SCRIPT_FILE")) std::thread(script_file_main, std::string(f)).detach();
     if (const char* s = std::getenv("SWBF3_SCRIPT")) std::thread(script_main, std::string(s)).detach();
-    else if (!std::getenv("SWBF3_NO_PAD")) std::thread(pad_main).detach();
-    // The game's Remote-speaker alarm (armed at 80462498 by OSSetPeriodicAlarm,
-    // every 405000 ticks: 150 Hz) runs 80463AC8, which for each of 4 channels
-    // (80A3C9E0 + 0x80 n) pulls AX's Remote samples, ADPCM-encodes them and sends
-    // them (80466088). We have no Remote speaker; the alarm does nothing here.
+    else if (!std::getenv("SWBF3_NO_PAD") && !std::getenv("SWBF3_SCRIPT_FILE")) std::thread(pad_main).detach();
+    // The game's Remote-speaker alarm (OSSetPeriodicAlarm at 80462494: alarm
+    // 80A3CBE0, every 405000 ticks = 150 Hz, handler 80463AC8, which for each of
+    // 4 channels (80A3C9E0 + 0x80 n) pulls AX's Remote samples, ADPCM-encodes
+    // them and sends them, 80466088). We have no Remote speaker: that alarm is
+    // never armed, so nothing in the OS alarm queue points into its block.
     // Idea credit: SWBF3-PC 0.4.4 (stopping wii_remote_speaker_alarm); our code.
-    rt_override(0x80463AC8, "Remote speaker alarm 150 Hz (skipped: no speaker)", [](PPCContext&) {});
-    if (std::getenv("SWBF3_ALARMLOG"))
-        o_periodic = ppc_hook("OSSetPeriodicAlarm", [](PPCContext& c) {   // (alarm, start u64 r5:r6, period r7:r8, handler r9)
-            rt_log("alarm: periodic %08X period %08X%08X handler %08X from %08X", c.r[3], c.r[7], c.r[8], c.r[9], c.lr);
-            o_periodic(c);
-        });
+    o_periodic = rt_override(0x80485634, "OSSetPeriodicAlarm (the Remote speaker's 150 Hz alarm is never armed)", [](PPCContext& c) {
+        static const bool log = std::getenv("SWBF3_ALARMLOG");   // (alarm, start r5:r6, period r7:r8, handler r9)
+        if (log) rt_log("alarm: periodic %08X period %08X%08X handler %08X from %08X", c.r[3], c.r[7], c.r[8], c.r[9], c.lr);
+        if (c.r[3] == 0x80A3CBE0 && c.r[9] == 0x80463AC8) return;
+        o_periodic(c);
+    });
+    rt_override(0x80463AC8, "Remote speaker alarm handler (a no-op: second line, the alarm is never armed)", [](PPCContext&) {});
+    // W8: a saber hero on foot ran the way the stick pointed when it was
+    // pressed, not where the camera faces. melee_component_bf::vf43 (8014FC04,
+    // (this, out vec2)) builds the hero's move: locked on (8006B460), the
+    // circling move; else, with flag 4 of this+0x20, it re-projects the stick
+    // through 8013328C into the frame stored at the start of the move (+0x50
+    // rows 0x40/0x20). Without that flag it only scales the stick, so the move
+    // is relative to the hero's facing each frame. Locked on is unchanged (that
+    // branch never reads the flag). Credit: the backlog W8 / SWBF3-PC 0.4.3's
+    // hero_soldier_movement idea; our code.
+    o_melee_move = rt_override(0x8014FC04, "melee_component_bf::vf43 (W8: hero moves relative to facing)", [](PPCContext& c) {
+        uint32_t flags = c.r[3] + 0x20, v = ld32(flags);
+        st32(flags, v & ~4u);
+        o_melee_move(c);
+        st32(flags, (ld32(flags) & ~4u) | (v & 4u));
+    });
+    // Blank hint icon: "Play as <hero>? [holocronSwitcherOn] to accept" is the
+    // PS3/360 string; the Wii mapper has no rule of that name (the Wii takes the
+    // hero through the holocron switcher: 1, then A), so
+    // CPlayerInputMapper::GetButtonNumFromRuleName (8030676C, (mapper, name) ->
+    // button or -1) found nothing and the glyph was empty. A miss on that name
+    // is asked again as "awarenessHolocronToggle" (the DOL's string at 80672A70).
+    o_rule_button = rt_override(0x8030676C, "GetButtonNumFromRuleName (holocronSwitcherOn -> the Wii's 1 button)", [](PPCContext& c) {
+        uint32_t mapper = c.r[3], name = c.r[4];
+        o_rule_button(c);
+        if ((int32_t)c.r[3] == -1 && name && guest_str(name) == "holocronSwitcherOn") {
+            c.r[3] = mapper; c.r[4] = 0x80672A70;
+            o_rule_button(c);
+            static bool said = false;
+            if (!said) { said = true; rt_log("hint: [holocronSwitcherOn] -> button %d", (int32_t)c.r[3]); }
+        }
+    });
+    if (const char* w = std::getenv("SWBF3_WATCH")) write_watch(w);
     if (std::getenv("SWBF3_MEMWATCH")) std::thread(mem_watch).detach();
+    if (std::getenv("SWBF3_MEMSITES"))
+        std::thread([] { for (;;) { std::this_thread::sleep_for(std::chrono::seconds(30)); sites_dump(); } }).detach();
     if (std::getenv("SWBF3_GPWATCH")) {
         std::thread(gp_watch).detach();
         o_hang = ppc_hook("hwGpuHangCheck", [](PPCContext& c) {
@@ -382,6 +581,12 @@ void install() {
     o_alloc = rt_override(0x803A3134, "memAlloc's allocator (logs a failure)", [](PPCContext& c) {
         uint32_t size = c.r[3], heap = c.r[4], group = c.r[5], file = c.r[7], line = c.r[8], lr = c.lr;
         o_alloc(c);
+        static const bool sites = std::getenv("SWBF3_MEMSITES");
+        if (sites && c.r[3]) {
+            std::lock_guard<std::mutex> lk(g_sites_mu);
+            auto& b = g_sites[{file > 0x80000000 && file < 0x81800000 ? file : 0, line}];
+            b.first += size; ++b.second;
+        }
         static int n = 0;
         if (!c.r[3] && size && n++ < 20) {
             rt_log("memAlloc: %u bytes from heap %08X (group %08X) failed (%s:%u, called from %08X)", size, heap, group,

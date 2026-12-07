@@ -51,7 +51,7 @@ Space jump, Shift sprint, X crouch, E use/reload, Ctrl zoom, Tab scoreboard / mi
 | Space, Left Shift, Enter | A | jump / sprint (hold) / select in menus |
 | Left Ctrl, middle mouse | Z | zoom, lock target |
 | X | Minus | crouch |
-| E, Down arrow | D-pad down | reload, use, leave vehicle |
+| E, Down arrow | D-pad down | reload, use, leave vehicle; saber hero: block (held) |
 | F, Up arrow | D-pad up | melee, lightsaber, bail |
 | 1, Right arrow | D-pad right | swap weapon |
 | 2, Left arrow | D-pad left | swap secondary |
@@ -60,9 +60,12 @@ Space jump, Shift sprint, X crouch, E use/reload, Ctrl zoom, Tab scoreboard / mi
 | P | Plus | pause menu (Esc is wiiboot's own pause box) |
 | V, mouse back button | shake | Remote shake: saber-lock waggle (`gForce`); unverified in game |
 | R + W/A/S/D | Nunchuk roll | dodge roll that way (hold the direction); in flight barrel roll (A/D) or U-turn (W/S) |
-| G | Nunchuk throw | throw a carried item (`throwSecondary`) |
+| G | Nunchuk throw | throw a carried item / thermal detonator (`throwSecondary`) |
+| T | Nunchuk flick right | saber spin clockwise (`spinClockwise`) |
+| B | Nunchuk flick left | saber spin counter-clockwise (`spinCounterClockwise`); drop a carried item (`dropSecondary`) |
 | Z / C (held) | twist left / right | Remote + Nunchuk twisted a quarter turn: flight banking (`vehicleSteerLR`), zoom level, saber yaw |
-| left mouse + fast mouse swing | Remote slice | sword slice in the swing's direction (`lSlice` ...) and `anySwipe` |
+| left mouse + fast mouse swing | Remote slice | saber slice in the swing's direction (`lSlice` ...) and `anySwipe` (combos: chain them) |
+| right mouse (held) + fast mouse swing | C + Remote slice | Jedi: force-power motions (`jediMotionToggle` is C) |
 
 Diagonals are normalised (W+D moves as fast as W: 0.71 on each axis; a pad's
 stick is clamped to length 1 too): the backlog's W9.
@@ -96,7 +99,9 @@ the swbf3 layer plays it as the Remote + Nunchuk:
 | Y | D-pad up | melee, lightsaber |
 | D-pad | D-pad | weapon swaps, menus; left/right also twist (flight banking) |
 | B + left stick | Nunchuk roll | dodge roll / barrel roll / U-turn that way (B alone: Remote B) |
-| RT + fast right-stick flick | Remote slice | sword slice |
+| B + D-pad left / right | Nunchuk flick | saber spin counter-clockwise (drop item) / clockwise |
+| RT + fast right-stick flick | Remote slice | saber slice |
+| RB (held) + fast right-stick flick | C + Remote slice | Jedi force-power motions |
 | Start | Plus | pause |
 | Back / View | 2 | squad menu, switch seats |
 | Guide | 1 | awareness |
@@ -121,6 +126,7 @@ instead of faking accelerations (overrides, switchable in
 |---|---|---|
 | `inputHW_MotionQueryA` 8046AEE4, Remote id 0..3, 4 | slices `LSLICE`, `RSLICE`, `USLICE`, `DSLICE`; `anySwipe` (R1) | pointer swung fast with B held |
 | `inputHW_MotionQueryA`, Nunchuk id 3 | `THROW` (and `DOWN`) | G |
+| `inputHW_MotionQueryA`, Nunchuk id 0 / 1 | `LEFT` / `RIGHT` flicks | B / T; pad B + D-pad left / right |
 | `inputHW_MotionQueryB` 8046AF8C, Nunchuk v 0..3 | `LEFT_ROLL`, `RIGHT_ROLL`, `UP_ROLL`, `DOWN_ROLL` | R + direction, pad B + stick |
 | (KPAD) horizon, accelerations | `TILTZ`, `TILTZ1` (twist, about +-0.5 at a quarter turn) | Z / C, pad D-pad left/right |
 
@@ -130,10 +136,45 @@ with the stick held and the roll state given (no roll with the stick
 centred, as with a real Nunchuk); the twist reaches `TILTZ`/`TILTZ1`
 (+0.49 / -0.49). Not checked in play: slices (need a saber hero), the throw
 (needs a carried item), flight (banking direction: if it is reversed, swap
-Twist Left/Right in `config/keys.txt`). Not mapped: the Nunchuk's LEFT /
-RIGHT / UP flicks (saber spins, drop item).
+Twist Left/Right in `config/keys.txt`). Not mapped: the Nunchuk's UP flick
+(no rule of the game's Wii mapper reads it).
 
 Test switches: `SWBF3_PULSE="T:Q:ID;..."` answers query Q (0 Remote
 gesture, 1 Nunchuk gesture, 3 Nunchuk roll; 8 twist, 9 stick held) at T
 seconds; `SWBF3_INPUTLOG=1` lists the device's inputs with their bindings
 and logs the tilts.
+
+## By activity
+
+What the game reads, from its Wii rules (`playercontrols.res`), and the PC keys:
+
+- **Lightsaber (melee weapon in hand):** attack / charge B (left mouse); slices: left mouse
+  + a fast mouse swing (left, right, up, down); spins: T / B; block: E (held); ignite: F;
+  lock on: Left Ctrl (Z), then Space jumps over the target; saber yaw: twist (Z / C).
+  Force powers: hold right mouse (C, `jediMotionToggle`) and swing.
+  Saber lock: shake (V, `saberLockWaggleForce`).
+- **Throws:** G throws the grenade / carried item; B drops the carried item.
+- **Evasion:** R + W/A/S/D: dodge roll that way (a direction must be held).
+- **Flying vehicles:** pitch W/S (stick Y), turn A/D (stick X, `lookLR`), bank Z / C (twist,
+  `vehicleSteerLR`), boost X (Minus), fire left mouse, secondary Space (A), target Left Ctrl,
+  land / exit E, bail F; tricks: R + A/D barrel roll, R + W/S loop / U-turn.
+- **Hero on foot (W8):** the move follows the hero's facing each frame (override 8014FC04,
+  `melee_component_bf::vf43`); locked on, it still circles the target. Not tried in a hero
+  match yet (switch it off in `config/overrides.txt` if it plays worse).
+- **Scoreboard:** Tab (Remote 2, `miscMenu`); pause: P.
+
+All of it is rebindable in `config/keys.txt` (`Action 1..4`, `Twist Left/Right`, `Shake` and
+the Wii buttons).
+
+## Button icons in hints
+
+Hint strings name a control rule in brackets (`strings_global.bs`: "Play as %1?
+[holocronSwitcherOn] to accept"), and `CPlayerInputMapper::GetButtonNumFromRuleName`
+(8030676C) turns the rule into the button whose icon is drawn. The hero prompt is the
+PS3/360 string; the Wii mapper has no `holocronSwitcherOn` (on the Wii the hero is taken
+through the holocron switcher: 1, then A), so the icon was blank. Override 8030676C asks
+again for `awarenessHolocronToggle` (the Wii's 1 button; Q on the keyboard) when that
+name misses; it logs `hint: [holocronSwitcherOn] -> button N` the first time. Not yet
+seen in play (the prompt needs a hero earned in a match). Two more tags have no Wii
+rule and stay blank on purpose: `[evasive]` (on the Wii a Nunchuk roll: R + direction
+here) and `[toggleFlyMode]` (hover mode hints).

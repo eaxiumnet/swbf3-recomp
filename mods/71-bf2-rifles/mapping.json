@@ -1,0 +1,14 @@
+{
+  "comment": "SWBF3 infantry blaster rifles take the stats of the matching Battlefront II (2005) rifle. Read by `odf map`; the numbers come from the user's own BF2 side LVLs at build time. Damage is scaled from BF2's clone trooper MaxHealth to SWBF3's soldier fullhealth (build.py reads it from templates.war). BF2's CIS rifleman class is the super battle droid (wrist blaster), so the E-5 takes the B1 rifle, cis_weap_inf_rifle, by name.",
+  "trooper_health": { "bf_unit": "rep_inf_ep3_rifleman", "swbf3": 1.6 },
+  "units": [
+    { "unit": "rep_inf_ep3_rifleman", "weapon": 0, "gun": "bfdc15BR",
+      "fields": ["bulletDamage", "autoFireTime", "manualFireTime", "clipSize", "bulletSpeed", "bulletExpireTime"] },
+    { "unit": "cis_inf_rifleman", "weapon": "cis_weap_inf_rifle", "gun": "bfE5Blaster",
+      "fields": ["bulletDamage", "autoFireTime", "manualFireTime", "clipSize", "bulletSpeed", "bulletExpireTime"] },
+    { "unit": "imp_inf_rifleman", "weapon": 0, "gun": "bfE11BR",
+      "fields": ["bulletDamage", "autoFireTime", "manualFireTime", "clipSize", "bulletSpeed", "bulletExpireTime"] },
+    { "unit": "all_inf_rifleman", "weapon": 0, "gun": "bfa280BR",
+      "fields": ["bulletDamage", "autoFireTime", "manualFireTime", "clipSize", "bulletSpeed", "bulletExpireTime"] }
+  ]
+}

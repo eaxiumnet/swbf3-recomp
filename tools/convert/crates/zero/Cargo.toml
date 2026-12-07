@@ -1,0 +1,8 @@
+[package]
+name = "zero"
+description = "Readers for Pandemic Zero-engine (SWBF 2004 / SWBF II 2005) munged .lvl files: ucfb chunks, sound banks, streams, ODF classes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
