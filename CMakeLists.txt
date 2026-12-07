@@ -13,7 +13,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Optimisation of everything (docs/perf.md): the build type's own flags come first, so these win. Release alone
 # gave -O1 here before; SWBF3_OPT=-O1 reproduces that. SWBF3_LTO=ON adds -flto (needs gcc-ar/gcc-ranlib as
 # CMAKE_AR/CMAKE_RANLIB, and drops -mbig-obj, which the LTO plugin cannot read).
-set(SWBF3_OPT "-O2" CACHE STRING "optimisation flag for all targets")
+set(SWBF3_OPT "-O3" CACHE STRING "optimisation flag for all targets")
 option(SWBF3_LTO "link-time optimisation (gcc)" OFF)
 # SWBF3_PGO=gen: instrumented build (set SWBF3_PGO_DUMP=<s> when running: the profile is written then, since the
 # runtime ends with _Exit); then reconfigure the SAME build folder with SWBF3_PGO=use (the .gcda sit by the objects).
@@ -26,6 +26,8 @@ if(NOT MSVC)
     add_compile_definitions(SWBF3_PGO_GEN)
   elseif(SWBF3_PGO STREQUAL "use")
     add_compile_options(-fprofile-use -fprofile-correction -Wno-missing-profile)
+    add_compile_definitions(SWBF3_PGO_GEN)   # same source as the gen build, or the profile does not match
+    add_link_options(-fprofile-generate)   # only for libgcov (__gcov_dump)
   endif()
   if(SWBF3_LTO)
     add_compile_options(-flto=auto)

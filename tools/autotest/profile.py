@@ -12,6 +12,7 @@ from pathlib import Path
 ap = argparse.ArgumentParser()
 ap.add_argument('log'); ap.add_argument('exe'); ap.add_argument('--top', type=int, default=30)
 ap.add_argument('--symbols', default=str(Path(__file__).resolve().parents[2] / 'build' / 'recomp' / 'symbols.tsv'))
+ap.add_argument('--guest', action='store_true', help='list only recompiled guest functions')
 ap.add_argument('--after', type=float, default=0, help='ignore log lines before this time (s)')
 a = ap.parse_args()
 log = Path(a.log)
@@ -35,7 +36,7 @@ def name(addr):
     if m:
         g = int(m.group(1), 16)
         return f'{g:08X} {guest.get(g, "?")}'
-    return 'host: ' + n.split('(')[0]
+    return 'host: ' + (re.sub(r'\((?:[^()]|\([^()]*\))*\)(?: const)?$', '', n) or n)
 
 count, total = collections.Counter(), 0
 for ln in log.read_text(errors='replace').splitlines():
@@ -48,5 +49,5 @@ for ln in log.read_text(errors='replace').splitlines():
         n = int(m.group(2)); total += n
         count[name(int(m.group(1), 16)) + (f'  (inside {m.group(3)})' if m.group(3) else '')] += n
 print(f'{total} samples in {log}')
-for k, n in count.most_common(a.top):
+for k, n in [kv for kv in count.most_common() if not a.guest or not kv[0].startswith('host:')][:a.top]:
     print(f'{n:7d} {100 * n / total:5.1f}%  {k}')

@@ -81,7 +81,7 @@ It does not run the game; that is M1.
 | Hooks bound (wiikit `runtime/hooks.txt`) | 43 functions found; 23 names absent (below) |
 | Game-specific HLE stubs | 0 needed for link (the stub runtime satisfies every external) |
 | Generated output | 195 `recomp_NNN.cpp` + `funcs.h`, `table.cpp`, `hooks.cpp`, `rso.cpp`: 117.6 MB of C++ |
-| Build | MinGW-w64 g++ 16.1, `-O1`, Ninja `-j12`, 16 cores: 2 min 58 s clean; 0 errors, 0 warnings; `librecomp.a` 53.7 MB, `linkcheck.exe` 40.4 MB |
+| Build | MinGW-w64 g++ 16.1, `-O1` (now `-O3`, docs/perf.md), Ninja `-j12`, 16 cores: 2 min 58 s clean; 0 errors, 0 warnings; `librecomp.a` 53.7 MB, `linkcheck.exe` 40.4 MB |
 | Recompile time | ~20 s (Python 3.13) |
 
 For comparison, `--mode discover` (wiikit's documented stripped-DOL path,

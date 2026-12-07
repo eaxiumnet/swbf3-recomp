@@ -11,7 +11,8 @@ Artifacts (log, result.json, --dump frames) stay under <out>, outside git:
 default <repo>/../SWBF3_work/recomp/autotest.
 
     py -3 tools/autotest/bf3auto.py selftest
-    py -3 tools/autotest/bf3auto.py run --exe build/o1/wiiboot.exe --name o1_1 --secs 240 [--script S] [--dump-every N]
+    py -3 tools/autotest/bf3auto.py run --exe build/o3/wiiboot.exe --name o3_1 --secs 190 [--script S] [--dump-every N]
+    py -3 tools/autotest/bf3auto.py run --exe build/o3/wiiboot.exe --name prof --secs 330 --stretch 2 --env WIIKIT_PROFILE=1
     py -3 tools/autotest/bf3auto.py summarize <run folder>
 """
 import argparse, json, os, re, shutil, statistics, subprocess, sys, threading, time
@@ -35,7 +36,6 @@ MENU = ';'.join(f'{t}:{b}{P}' for t, b in [(10, 'A+B'), (14, 'A'), (18, 'A'), (2
 # (Instant Play, Z + DOWN + A, picks a random map: no good for comparisons.)
 TATOOINE = MENU + ';' + ';'.join(f'{t}:{b}{P}' for t, b in [(37, 'DOWN'), (39, 'A'), (45, 'A'), (51, 'A'), (57, 'DOWN'), (58, 'A'),
                                                             (62, 'A'), (130, 'A'), (136, 'A'), (142, 'A'), (148, 'A')])
-INSTANT_PLAY = TATOOINE
 
 # --- parsing (pure functions on "<t> <line>" text; selftested) ---
 FLAGS = {  # name -> regex
@@ -46,7 +46,7 @@ FLAGS = {  # name -> regex
 COUNT = {'match': 2}   # the n-th occurrence counts: the first reset is the frontend's, the second the level's
 PERF = re.compile(r'perf: ([\d.]+) fps; frame ([\d.]+) ms; game thread: vertices ([\d.]+), textures ([\d.]+), '
                   r'waiting for the renderer ([\d.]+); renderer ([\d.]+), presenting ([\d.]+) ms')
-STATS = re.compile(r'stats: t=(\d+) cpu=(\d+) threads=(\S*)')
+STATS = re.compile(r'stats: t=(\d+) cpu=(\d+) threads=((?:\d+:\d+,?)*)')
 MAPRE = re.compile(r'Loading detail geom:bg/([\w/]+?)_terrain')
 CRASH = re.compile(r'(wiikit: .*|rt_die.*|Unhandled.*|exception.*|FATAL.*)', re.I)
 
@@ -116,7 +116,7 @@ class WiiEnv:
         self.proc = self.f = self.t0 = None
         self.hung = self.crashed = False
 
-    def reset(self, script=INSTANT_PLAY, secs=240):
+    def reset(self, script=TATOOINE, secs=240):
         d = self.dir
         if (d / 'extract').exists(): os.rmdir(d / 'extract')      # a junction: drop the link, never what it points to
         if d.exists(): shutil.rmtree(d)
@@ -218,14 +218,17 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('cmd', choices=['selftest', 'run', 'summarize'])
     ap.add_argument('arg', nargs='?')
-    ap.add_argument('--exe'); ap.add_argument('--name', default='run'); ap.add_argument('--script', default=INSTANT_PLAY)
+    ap.add_argument('--exe'); ap.add_argument('--name', default='run'); ap.add_argument('--script', default=TATOOINE)
     ap.add_argument('--secs', type=float, default=240); ap.add_argument('--dump-every', type=int, default=0)
     ap.add_argument('--until'); ap.add_argument('--no-stats', action='store_true')
+    ap.add_argument('--env', action='append', default=[], help='K=V for the game, e.g. WIIKIT_PROFILE=1')
+    ap.add_argument('--stretch', type=float, default=1, help='multiply the script times (slow runs: profiler, PGO training)')
     a = ap.parse_args()
     if a.cmd == 'selftest': selftest()
     elif a.cmd == 'summarize': print(json.dumps(summarize(a.arg), indent=1))
     else:
-        env = WiiEnv(a.exe, a.name, dump_every=a.dump_every, stats=not a.no_stats)
-        env.reset(a.script, a.secs)
+        env = WiiEnv(a.exe, a.name, dump_every=a.dump_every, stats=not a.no_stats, env=dict(e.split('=', 1) for e in a.env))
+        script = ';'.join(f'{float(x.split(":")[0]) * a.stretch:g}:' + x.split(':', 1)[1] for x in a.script.split(';'))
+        env.reset(script, a.secs)
         o, info = env.step(a.secs + 20, a.until)
         print(json.dumps(dict(obs=o, info=info, result=env.close()), indent=1))
