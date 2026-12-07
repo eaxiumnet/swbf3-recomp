@@ -114,6 +114,7 @@ community, put them anywhere, set `FRD_RESCOMP`.
 | `71-bf2-rifles` | 0 | the four infantry rifles take Battlefront II's rifle stats | `SWBF2_LVL`, `FRD_RESCOMP` |
 | `72-es-sounds` | 0 | Elite Squadron (PSP) menu clicks and ground/space/hyperspace transition stings | `PSP_ES_DIR`, `FFMPEG` |
 | `73-bf2-chatter-vo` | 0 | clone and droid "Spread out!" chatter becomes Battlefront II's "Take cover!" lines, subtitles too | `SWBF2_LVL` |
+| `74-vo-fill` | 0 | placeholder voice lines filled from Battlefront II (loudness-matched), the rest muted, subtitles set to the BF2 words | `SWBF2_LVL` |
 | `90-example-string` | 0 | template: one changed string | nothing |
 
 ### 10-prompt-fixes
@@ -330,6 +331,22 @@ grenade warning "Spread out!" of two speakers (`lines.tsv`):
 Both subtitles (`STR_SPEECH_MPL_122_CLNTR`, `_DRDTR`) become "Take cover!" (`string_edits.tsv`
 rows, so they stack with other string mods). With `25-muted-blank-sounds` on as well, 73 (the later folder) keeps its
 clone line; the other placeholders stay silent.
+
+### 74-vo-fill
+
+The placeholder voice lines of the English set, filled from Battlefront II (2005) in bulk
+(`tools/convert/data/vo_fill.tsv`, `scripts/vo_fill_table.py`, `build.py` of the mod):
+
+* The table lists every placeholder line as `fill` (a BF2 sample and its words) or `mute`.
+  A line is matched by meaning and faction (from its name and the unit type that speaks it),
+  never by the placeholder's own audio: all 2,994 share one recording.
+* `build.py` extracts only the needed BF2 samples from your `SOUND/*.LVL`
+  (`lvlsnd --only-list`), matches each to the loudness of real lines of the same speaker,
+  encodes it like the target `.dsp`, and writes the subtitle rows to `string_edits.tsv`
+  (composable, like 73).
+* Every other placeholder is muted, as `25-muted-blank-sounds` does; a line that is not the
+  placeholder on your copy is left alone.
+* Needs `SWBF2_LVL` (your BF2 data folder). Status: built, not played yet.
 
 ### 70-bf2-menu-sound and 71-bf2-rifles
 
