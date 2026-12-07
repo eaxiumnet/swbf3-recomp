@@ -183,7 +183,10 @@ BF2's `CORE.LVL` sound bank and encodes it as `hud/gui_select.dsp` with that fil
 loop flag and padding. 71 maps BF2's rifleman rifles (damage, ShotDelay, RoundsPerClip,
 bolt Velocity and LifeSpan; damage scaled from BF2's 400-health trooper to SWBF3's
 `soldier_healthcomponent` fullhealth) onto `bfdc15BR`, `bfE5Blaster`, `bfE11BR`, `bfa280BR`
-in `guninfomgr.war` (`mapping.json`); the `_up` upgrades keep SWBF3's values.
+in `guninfomgr.war` (`mapping.json`); the `_up` upgrades keep SWBF3's values. BF2's damage
+falloff over the bolt's flight (80 to 50 for the rifle) is not mapped. **71 and `60-bolt-range`
+both replace the whole `guninfomgr.war`**: with both on, the later folder (71) wins and the
+bolt-range edits are lost; they cannot be combined yet.
 
 ## Writing a mod
 
@@ -214,8 +217,8 @@ Tested with wiiboot (a copy of the 2026-12-06 build), scripted input like the re
 | `10-prompt-fixes` | built, string file served on every boot; the training level itself was **not** played, so the Rancor hint is unverified in game |
 | `20-hd-ui` | 256 cap: title, menus, Instant Action map list, spawn menu and HUD draw, match loads (Kashyyyk, 2 of 2 reached); 512 and 1024 caps crash the level load (memory, above); the 640x360 logo draws |
 | `30-fog-distance`, `40-tree-lod`, `60-bolt-range` | built; decompile-diff shows only the intended lines; served; Kashyyyk match loads and runs with all three. **No visual or in-play A/B was captured**: the scripted spawn looks at a hangar ceiling, so fog, tree LOD (Endor) and bolt range (needs a vehicle) are unverified |
-| `70-bf2-menu-sound` | built from the BF2 PS2 disc; served; **plays**: an `WIIKIT_AXTRACE` run of the menu walk shows AX voice output equal, 4 samples at a time, to the new file's own decode at every menu A press (540 voice frames, `tools/convert/scripts/ax_match.py`), and the original sound nowhere |
-| `71-bf2-rifles` | built from the BF2 PS2 disc; decompile-diff shows only the 24 mapped lines; served; Instant Action match loads and plays with 70 and 71 on, no fatal log lines. Damage/rate in combat not measured |
+| `70-bf2-menu-sound` | (wiiboot of 2026-12-07, master with local changes) built from the BF2 PS2 disc; served; **plays**: an `WIIKIT_AXTRACE` run of the menu walk shows AX voice output equal, 4 samples at a time, to the new file's own decode at every menu A press (540 voice frames, `tools/convert/scripts/ax_match.py`), and the original sound nowhere |
+| `71-bf2-rifles` | (same build) built from the BF2 PS2 disc; decompile-diff shows only the 24 mapped lines; served; Instant Action match loads and plays with 70 and 71 on, no fatal log lines. Damage/rate in combat not measured |
 
 Known problems of the base build that you will meet while testing (not caused by mods):
 

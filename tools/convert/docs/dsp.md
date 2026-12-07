@@ -17,7 +17,7 @@ length that fits one channel). So: interleave = none, channels = 1.
 | Frame | 8 bytes = 1 header byte `predictor << 4 | scale` + 7 bytes = 14 signed 4-bit samples, high nibble first |
 | Rates | 22,050 Hz: 21,924 files; 32,000 Hz: 13,090; 44,100 Hz: 2; 48,000 Hz: 1 |
 | Rate by folder | `english/` VO: 20,939 at 22,050, 2,043 at 32,000. `shared/` (SFX, music, speech): 32,000, except `hit_reacts*` (931 at 22,050) and a few dozen speech/react files |
-| Loop flag | 1 on 34,979 files, 0 on 38 (35 `speech/ingame_signposting/l00*` lines, `footsteps_trooper/c5.dsp`, `weapons/ground_turret/wpn_hothdishlaser3.dsp`) |
+| Loop flag | 1 on 34,979 files, 0 on 38 (36 `speech/ingame_signposting/l00*` lines, `footsteps_trooper/c5.dsp`, `weapons/ground_turret/wpn_hothdishlaser3.dsp`) |
 | Loop range | always `loop_start = 2` (first sample) and `loop_end = num_nibbles - 1` (last sample) |
 | Length | 0.028 s to 667 s; median 1.26 s |
 | File size | `0x60 + ceil(nibbles / 2)` exactly (9,681 files), or that plus 1..31 zero bytes so the file is a multiple of 32 bytes (25,336 files). 8,503 files are not 32-byte aligned, so the engine does not need the padding. Padding bytes are zero (checked on 800 random padded files) |

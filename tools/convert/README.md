@@ -62,7 +62,10 @@ Reads every SampleBank and Stream (`SoundBankList`/`StreamList`) of the given LV
 writes `DIR/<lvl>/<bank>/<name>.wav` plus `DIR/index.tsv` (lvl, bank, id hash, name, how
 the name was found, format, channels, rate, seconds, file). Decodes PS2 SPU2 ADPCM (mono, and
 stereo streams in 16 KiB left/right blocks), PC 16-bit PCM and IMA ADPCM (mono and stereo;
-stream substreams become `__sub0`, `__sub1` files).
+stream substreams become `__sub0`, `__sub1` files). The stereo layouts follow openbf's
+measurements; on a PS2 stereo stream the decoded channels run on without jumps across the
+16 KiB block joins (a wrong left/right pairing would break there), but no stereo file was
+checked by ear.
 
 Names: the game stores sample ids and sound names as hashes only. Candidates come from the
 printable strings of the `--dict` LVLs (the ODF sound names, e.g. `rep_weap_inf_rifle_fire`)
