@@ -21,3 +21,7 @@ MIXInit                      # A1: its table is sized for the voice count
 80468248   # inputHW_PollControllers: wraps the poll for those
 8046AF8C   # inputHW_MotionQueryB: Nunchuk rolls from PC actions
 803AAE2C   # inputButtonPressed: SWBF3_INPUTLOG
+803A3134   # memAlloc's allocator: log a failed allocation (src/swbf3_layer.cpp)
+804B188C   # MEMAllocFromExpHeapEx: the same
+80485634   # OSSetPeriodicAlarm: SWBF3_ALARMLOG
+80463AC8   # the Remote speaker alarm handler: skipped (src/swbf3_layer.cpp)

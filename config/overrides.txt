@@ -16,3 +16,4 @@
 80468248=on   # inputHW_PollControllers: wrapped to time the PC motion pulses
 8046AEE4=on   # inputHW_MotionQueryA: rolls and sword slices from PC actions
 8046AF8C=on   # inputHW_MotionQueryB: dodge / barrel rolls from PC actions
+80463AC8=on   # the Remote speaker alarm (150 Hz): skipped, there is no speaker

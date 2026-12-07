@@ -400,7 +400,7 @@ index daf73d5..bfe4591 100644
  // A block the AI DMA starts playing: frames of big-endian 16-bit stereo,
  // right then left, as the Wii's AI reads them.
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..cadabd0 100644
+index 8fa3ddb..b9711a7 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
 @@ -1046,6 +1046,8 @@ struct Binding { SDL_Scancode key; uint32_t mouse; uint32_t bits; bool shake; bo
@@ -469,6 +469,15 @@ index 8fa3ddb..cadabd0 100644
  }
  ClassicState video_classic(int chan) {
      std::lock_guard<std::mutex> lk(pad_mx);
+@@ -1711,6 +1741,8 @@ void video_run(const char* title) {
+     int w0 = opt.window_w ? opt.window_w : (opt.widescreen ? 1280 : 960), h0 = opt.window_h ? opt.window_h : 720;
+     SDL_WindowFlags wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
+     if (opt.fullscreen) wflags |= SDL_WINDOW_FULLSCREEN;
++    // scripted test runs: a window that never takes the keyboard focus
++    if (getenv("WIIKIT_NOFOCUS")) wflags |= SDL_WINDOW_NOT_FOCUSABLE;
+     win = SDL_CreateWindow(title, w0, h0, wflags);
+     if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
+     SDL_GLContext ctx = SDL_GL_CreateContext(win);
 diff --git a/runtime/video.h b/runtime/video.h
 index 3853216..6fa11ae 100644
 --- a/runtime/video.h

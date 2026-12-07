@@ -12,6 +12,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(SWBF3_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/recomp" CACHE PATH "wiikit recompiler output")
 set(WIIKIT_RUNTIME "${CMAKE_CURRENT_SOURCE_DIR}/third_party/wiikit/runtime")
+# MEM2 size (wiikit mem.h; the console has 64 MiB)
+set(SWBF3_MEM2_SIZE "0x10000000" CACHE STRING "emulated MEM2 bytes")
+add_compile_definitions(WIIKIT_MEM2_SIZE=${SWBF3_MEM2_SIZE}u)
 
 if(NOT EXISTS "${SWBF3_GEN_DIR}/funcs.h")
   message(FATAL_ERROR "No generated code in ${SWBF3_GEN_DIR}: run tools/recomp_swbf3.py first")
