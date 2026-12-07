@@ -23,12 +23,13 @@ const USAGE: &str = "\
 lvlsnd: SWBF / SWBF II sound banks and streams to WAV
 
   lvlsnd list LVL...
-  lvlsnd extract --out DIR [--dict PATH]... [--names FILE]... [--only NAME]... LVL...
+  lvlsnd extract --out DIR [--dict PATH]... [--names FILE]... [--only NAME]... [--only-list FILE] LVL...
 
   LVL / PATH: a .lvl file or a folder searched for .lvl files.
   --dict    LVLs whose text strings are tried as names (side, common, core LVLs)
   --names   text files with one candidate name per line
   --only    extract only samples whose resolved name contains this text
+  --only-list  extract only samples whose resolved name is a line of FILE (exact)
   Writes DIR/<lvl>/<bank>/<name>.wav and DIR/index.tsv. Read-only on the inputs.
 ";
 
@@ -112,6 +113,7 @@ fn sanitize(s: &str) -> String {
 fn run(args: &[String], extract: bool) -> R {
     let mut inputs = Vec::new();
     let (mut dicts, mut names, mut only) = (Vec::new(), Vec::new(), Vec::new());
+    let mut exact: HashSet<String> = HashSet::new();
     let mut out_dir = None;
     let mut i = 0;
     while i < args.len() {
@@ -120,6 +122,11 @@ fn run(args: &[String], extract: bool) -> R {
             "--dict" => dicts.push(args.get(i + 1).cloned().unwrap_or_default()),
             "--names" => names.push(args.get(i + 1).cloned().unwrap_or_default()),
             "--only" => only.push(args.get(i + 1).cloned().unwrap_or_default().to_ascii_lowercase()),
+            "--only-list" => {
+                let f = args.get(i + 1).cloned().unwrap_or_default();
+                let txt = std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?;
+                exact.extend(txt.lines().map(|l| l.trim().to_ascii_lowercase()).filter(|l| !l.is_empty()));
+            }
             a => {
                 lvls(Path::new(a), &mut inputs);
                 i += 1;
@@ -220,7 +227,10 @@ fn run(args: &[String], extract: bool) -> R {
                         (format!("{:08x}", s.id), "hash")
                     };
                     *totals.entry(src).or_default() += 1;
-                    if !only.is_empty() && !only.iter().any(|o| name.contains(o.as_str())) {
+                    if (!only.is_empty() || !exact.is_empty())
+                        && !only.iter().any(|o| name.contains(o.as_str()))
+                        && !exact.contains(&name)
+                    {
                         continue;
                     }
                     let mut file = sanitize(&name);
