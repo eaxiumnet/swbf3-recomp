@@ -218,7 +218,22 @@ episode: arrival, death, or 150 steps (10 s of game time at frame_skip 4).
 Random policy (600 steps, 1 instance): 4 episodes, 1.04x real time, 13 steps/s, episode reset
 0.1 ms, boot to first observation 87 s.
 
-PPO: see "PPO sanity result" below.
+PPO sanity run (`train_ppo.py ppo 24000 4`: stable-baselines3 PPO, MLP, 4 instances in parallel, 24k
+steps = 96k game frames, 1259 s wall, ~19 steps/s in total including the 4 boots), then 20 deterministic
+episodes each with a fresh eval instance:
+
+| policy | mean return (m closed on the goal in 150 steps) | goals reached |
+|---|---|---|
+| PPO, trained | 3.20 | 0 / 20 |
+| random | 0.14 | 0 / 20 |
+| stand still | 0.00 | 0 / 10 |
+
+The pipeline learns (return 20x the random policy; policy std 1.0 -> 0.89) but does not solve the task: it
+walks toward the goal for ~3 m of the 6-12 m and stalls. Value loss fell to ~3e-4 by the end, so late
+episodes paid almost nothing: likely the agent wedged against level geometry (Tatooine spawn area, no
+teleport to clear it) or the soldier stopped answering moveFB (mid-match respawn screens). Next for this
+task: log trajectories per episode, a goal setter that samples only open ground (nav mesh or recorded
+positions), longer training, and a teleport setter once the body transform is writable.
 
 ## Next phases
 
