@@ -16,4 +16,6 @@
 80468248=on   # inputHW_PollControllers: wrapped to time the PC motion pulses
 8046AEE4=on   # inputHW_MotionQueryA: rolls and sword slices from PC actions
 8046AF8C=on   # inputHW_MotionQueryB: dodge / barrel rolls from PC actions
-80463AC8=on   # the Remote speaker alarm (150 Hz): skipped, there is no speaker
+80485634=on   # OSSetPeriodicAlarm: the Remote speaker alarm (150 Hz) is never armed
+80463AC8=on   # the Remote speaker alarm handler: a no-op (second line)
+8014FC04=on   # W8: a saber hero on foot moves relative to its facing (locked on still circles)
