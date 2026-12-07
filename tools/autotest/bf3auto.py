@@ -144,7 +144,7 @@ class WiiEnv:
         args += self.args
         if not self.audio: args.append('--no-audio')
         if self.dump_every: (d / 'dump').mkdir(); args += ['--dump', 'dump', '--dump-every', str(self.dump_every)]
-        env = dict(os.environ, **self.extra)
+        env = dict(os.environ, WIIKIT_NOFOCUS='1', **self.extra)
         if closed: (d / 'input.txt').write_text(''); env['SWBF3_SCRIPT_FILE'] = str(d / 'input.txt')
         else: env['SWBF3_SCRIPT'] = script
         if self.stats: env.update(WIIKIT_PERF='1', SWBF3_STATS='1')
