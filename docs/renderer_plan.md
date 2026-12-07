@@ -15,9 +15,37 @@ source or headers this session, **[U]** unverified (needs a build or a run), **[
 * **R1 (b) Vulkan backend: opt-in with `--renderer vulkan`** (`src/render/video_vk.cpp`). GL is the
   default again: on a machine loaded with parallel runs, Vulkan matches ran at 8-13 fps (GL about 45)
   with a 341 ms present stall that set off the game's GPU-crash recovery. Vulkan becomes the default
-  again once it matches GL under load (persistent pipeline cache, pipelines made off the game thread,
-  a present that does not block). `vulkan_usable()` checks for Vulkan 1.3 with dual-source
-  blending. It
+  again once it matches GL under load and survives ten loaded runs.
+  * **Stall work (branch `vk-stalls`, 2026-12-07).** Measured first, in a match with other games
+    running: new draw pipelines took up to 190 ms each in the driver, on the renderer thread,
+    and frames took up to 410 ms. Changes:
+    * Draw pipelines are made by worker threads. A draw waits 3 ms for a new one, then it and
+      the draws after it are skipped until it is made. `SWBF3_VK_SYNC_PIPELINES=1` restores the
+      old behaviour.
+    * The VkPipelineCache starts from `<shader cache>/vk_pipelines.bin`, through the NVRHI
+      patch, and is written back every 5 s when pipelines were made.
+    * `acquireNextImage` waits 5 ms at most. Without an image, the frame is drawn but not shown.
+    * Every 5 s the renderer logs the programs and pipelines made, the draws skipped and the
+      longest frame.
+  * **Thirteen loaded match runs** (`renderer_tools/r3/loop.sh`, minimised, 1-7 other games
+    running, Instant Play's random maps; the figure is the average fps after the first minute):
+
+    | | avg fps per run | longest frame | "Recovering from a GPU crash" |
+    |---|---|---|---|
+    | Vulkan (10 runs) | 59.1, 59.2, 54.4, 59.9, 59.9, 51.9, 37.7, 33.4, 38.1, 37.4 | 63-535 ms | 2 runs (11, 13); the game went on |
+    | GL (3 runs) | 59.2, 57.5, 46.5 | (not logged) | 0 |
+
+    The first six Vulkan runs were at GL's level. The last four were not: they ran at 33-38
+    against GL's 46.5 at the same time, with 10-35 ms of renderer time per frame in seconds that
+    made no pipelines. The game's GPU check went off twice; no renderer wait came before it. The
+    work left:
+    * Make the programs (glslang, 5-17 ms each, still on the renderer thread) off-thread too.
+    * Find where the renderer's 10-35 ms goes under GPU contention. The candidates are
+      `waitEventQuery` on frame N-2 and read-backs.
+    * Warm the pipelines up from a list, as GL does with its shader list.
+
+    GL stays the default.
+  * `vulkan_usable()` checks for Vulkan 1.3 with dual-source blending. It
   uses NVRHI 648f745 and glslang eadc336 with Vulkan-Headers v1.4.352, all fetched into
   `deps/` (git-ignored) by `tools/get_render_deps.sh` and built by our CMake when present. The script
   also applies `patches/nvrhi-swbf3.patch`, which adds the sampler LOD range and Vulkan logic ops.
