@@ -30,8 +30,14 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -136,7 +142,19 @@ uint32_t last_xfb = 0;
 
 struct Prog { nvrhi::ShaderHandle vs, fs, fs_mv; uint32_t id; };   // fs_mv: fs that also writes motion (R3)
 std::unordered_map<std::string, Prog*> programs, programs_by_source;
-std::unordered_map<uint64_t, nvrhi::GraphicsPipelineHandle> pipelines;
+// Draw pipelines are made on worker threads (the driver's compile took up to 190 ms each in a match on
+// a loaded machine, and a renderer that stops that long stops the game, whose GPU watchdog then
+// "recovers"). A draw waits PIPE_WAIT_MS for its pipeline, then is skipped until it is there; the
+// pipeline cache goes to disk (vk_pipelines.bin in the shader cache) so the next run makes them fast.
+// SWBF3_VK_SYNC_PIPELINES=1: made on the spot, as before.
+struct PipeSlot { nvrhi::GraphicsPipelineHandle h; std::atomic<bool> ready{false}; };
+std::unordered_map<uint64_t, std::shared_ptr<PipeSlot>> pipelines;
+struct PipeJob { nvrhi::GraphicsPipelineDesc d; nvrhi::FramebufferHandle fb; std::shared_ptr<PipeSlot> slot; };
+std::mutex pipe_mx;
+std::condition_variable pipe_cv, pipe_done_cv;
+std::deque<PipeJob> pipe_jobs;
+std::atomic<int> pipes_made{0};
+uint64_t draws_skipped = 0;
 std::unordered_map<uint64_t, nvrhi::SamplerHandle> samplers;
 struct SetKey { nvrhi::ITexture* t[8]; nvrhi::ISampler* s[8]; bool operator==(const SetKey& o) const { return !std::memcmp(this, &o, sizeof *this); } };
 struct SetKeyHash { size_t operator()(const SetKey& k) const { size_t h = 0; for (auto p : k.t) h = h * 31 + (size_t)p; for (auto p : k.s) h = h * 31 + (size_t)p; return h; } };
@@ -297,7 +315,25 @@ Prog* program_for(uint8_t vflags) {
     return last;
 }
 
+// time the renderer spent making things a draw waited for, logged by present() (stalls under load)
+struct MakeStats { int progs = 0, pipes = 0; double prog_ms = 0, pipe_ms = 0, worst_ms = 0; } mk;
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+Prog* program_for_key_made(uint8_t vflags);
 Prog* program_for_key(uint8_t vflags) {
+    auto t0 = std::chrono::steady_clock::now();
+    int before = (int)cnt.programs;
+    Prog* p = program_for_key_made(vflags);
+    if ((int)cnt.programs != before) {
+        double ms = ms_since(t0);
+        ++mk.progs;
+        mk.prog_ms += ms;
+        mk.worst_ms = std::max(mk.worst_ms, ms);
+    }
+    return p;
+}
+Prog* program_for_key_made(uint8_t vflags) {
     std::string key = gx_shader_key(bp, xf, vflags);
     if (auto it = programs.find(key); it != programs.end()) return it->second;
     std::string vs, fs;
@@ -659,6 +695,81 @@ void bp_set(uint32_t v) {
 }
 
 // ---- draws --------------------------------------------------------------------------------------
+const bool pipe_sync = std::getenv("SWBF3_VK_SYNC_PIPELINES") != nullptr;
+constexpr int PIPE_WAIT_MS = 3;
+void pipe_worker() {
+    for (;;) {
+        PipeJob j;
+        {
+            std::unique_lock<std::mutex> lk(pipe_mx);
+            pipe_cv.wait(lk, [] { return !pipe_jobs.empty(); });
+            j = std::move(pipe_jobs.front());
+            pipe_jobs.pop_front();
+        }
+        nvrhi::GraphicsPipelineHandle h = dev->createGraphicsPipeline(j.d, j.fb);
+        if (!h) rt_log("vulkan: a draw pipeline was not made");
+        {
+            std::lock_guard<std::mutex> lk(pipe_mx);
+            j.slot->h = h;
+            j.slot->ready = true;
+        }
+        ++pipes_made;
+        pipe_done_cv.notify_all();
+    }
+}
+void pipe_workers_start() {
+    if (pipe_sync) return;
+    unsigned n = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 3u);
+    for (unsigned i = 0; i < n; ++i) std::thread(pipe_worker).detach();
+}
+// the pipeline cache on disk: read before the device is made, written (when pipelines were made since)
+// every 5 s by present(): the game leaves with _Exit, so not at the end
+std::vector<uint8_t> pipe_cache_initial;
+int pipes_saved = 0;
+std::string pipe_cache_file() { return opt.shader_cache.empty() ? std::string() : opt.shader_cache + "/vk_pipelines.bin"; }
+void pipe_cache_load() {
+    std::string f = pipe_cache_file();
+    if (f.empty()) return;
+    if (FILE* fp = std::fopen(f.c_str(), "rb")) {
+        std::fseek(fp, 0, SEEK_END);
+        long n = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        if (n > 0 && n < (256l << 20)) {
+            pipe_cache_initial.resize((size_t)n);
+            if (std::fread(pipe_cache_initial.data(), 1, (size_t)n, fp) != (size_t)n) pipe_cache_initial.clear();
+        }
+        std::fclose(fp);
+    }
+    if (!pipe_cache_initial.empty()) rt_log("vulkan: pipeline cache %s (%zu KiB)", f.c_str(), pipe_cache_initial.size() >> 10);
+}
+void pipe_cache_save(bool force) {
+    std::string f = pipe_cache_file();
+    int made = pipes_made;
+    if (f.empty() || (!force && made == pipes_saved)) return;
+    pipes_saved = made;
+    std::vector<uint8_t> data = vdev.getPipelineCacheData(vk::PipelineCache(nvrhi::vulkan::getPipelineCache(dev)));
+    if (data.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(opt.shader_cache, ec);
+    std::string tmp = f + ".tmp";
+    FILE* fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return;
+    bool ok = std::fwrite(data.data(), 1, data.size(), fp) == data.size();
+    ok = std::fclose(fp) == 0 && ok;
+    if (ok) std::filesystem::rename(tmp, f, ec);
+}
+
+// a new pipeline when it is made, or after PIPE_WAIT_MS without it, none (the draw is skipped, as are
+// the draws that want it before it is there: they do not wait again)
+nvrhi::IGraphicsPipeline* pipe_wait(PipeSlot& s) {
+    if (s.ready.load(std::memory_order_acquire)) return s.h;
+    auto t0 = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lk(pipe_mx);
+    pipe_done_cv.wait_for(lk, std::chrono::milliseconds(PIPE_WAIT_MS), [&] { return s.ready.load(); });
+    mk.pipe_ms += ms_since(t0);
+    return s.ready ? s.h.Get() : nullptr;
+}
+
 nvrhi::GraphicsPipelineHandle draw_pipe(Prog* p, uint8_t prim, bool tri, uint32_t cull) {
     uint32_t zm = bp[0x40], cm = bp[0x41];
     bool has_alpha = (bp[0x43] & 7) == 1;
@@ -667,7 +778,7 @@ nvrhi::GraphicsPipelineHandle draw_pipe(Prog* p, uint8_t prim, bool tri, uint32_
     uint64_t k = (uint64_t)p->id << 32 | (uint64_t)(zm & 0x1F) << 24 | (uint64_t)(cm & 0xFFFB) << 8 |
                  (uint64_t)has_alpha << 7 | (uint64_t)(tri ? cull : 0) << 5 | (uint64_t)((prim_class - 0x90) >> 3) | (uint64_t)(prim == 0x80 || prim == 0x88) << 3 |
                  (uint64_t)(obj_mv && T->omv) << 30 | (uint64_t)(xf[0x1026] == 0) << 31;
-    if (auto it = pipelines.find(k); it != pipelines.end()) return it->second;
+    if (auto it = pipelines.find(k); it != pipelines.end()) return it->second->ready.load(std::memory_order_acquire) ? it->second->h : nullptr;
     nvrhi::GraphicsPipelineDesc d;
     static const nvrhi::PrimitiveType topo[6] = {nvrhi::PrimitiveType::TriangleList, nvrhi::PrimitiveType::TriangleStrip,
                                                  nvrhi::PrimitiveType::TriangleFan, nvrhi::PrimitiveType::LineList,
@@ -715,10 +826,25 @@ nvrhi::GraphicsPipelineHandle draw_pipe(Prog* p, uint8_t prim, bool tri, uint32_
             logic_op_told = true;
         }
     }
-    nvrhi::GraphicsPipelineHandle pp = dev->createGraphicsPipeline(d, T->fb);
-    if (!pp) rt_log("vulkan: a draw pipeline was not made (key %llx, motion %d)", (unsigned long long)k, (int)mv_out);
-    pipelines.emplace(k, pp);
-    return pp;
+    auto slot = std::make_shared<PipeSlot>();
+    pipelines.emplace(k, slot);
+    ++mk.pipes;
+    if (pipe_sync) {
+        auto t0 = std::chrono::steady_clock::now();
+        slot->h = dev->createGraphicsPipeline(d, T->fb);
+        double ms = ms_since(t0);
+        mk.pipe_ms += ms;
+        mk.worst_ms = std::max(mk.worst_ms, ms);
+        slot->ready = true;
+        ++pipes_made;
+        return slot->h;
+    }
+    {
+        std::lock_guard<std::mutex> lk(pipe_mx);
+        pipe_jobs.push_back(PipeJob{d, T->fb, slot});
+    }
+    pipe_cv.notify_one();
+    return pipe_wait(*slot);
 }
 
 void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces) {
@@ -744,6 +870,8 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
     scene_draw_hook(wd, ht, fx(0x101D) - wd - (float)offx, fx(0x101E) - ht - (float)offy, sx1 - sx0, sy1 - sy0);
     vx = (fx(0x101D) - wd - (float)offx) * SC;
     vy = (fx(0x101E) - ht - (float)offy) * SC;
+    nvrhi::GraphicsPipelineHandle pipe = draw_pipe(p, prim, tri, cull);   // after the hook: it may change T
+    if (!pipe) { ++draws_skipped; return; }
 
     // the ring: XF and fragment uniforms when changed, then the vertices
     size_t bytes = (size_t)n * sizeof(GVtx);
@@ -782,7 +910,7 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
 
     nvrhi::GraphicsState st;
     nvrhi::IBindingSet* set = draw_set();
-    st.setPipeline(draw_pipe(p, prim, tri, cull)).setFramebuffer(T->fb).addBindingSet(set);
+    st.setPipeline(pipe).setFramebuffer(T->fb).addBindingSet(set);
     st.viewport.addViewport(nvrhi::Viewport(vx, vx + 2 * wd * SC, vy + 2 * ht * SC, vy, 0.0f, 1.0f));
     st.viewport.addScissorRect(nvrhi::Rect(px(sx0), px(sx1), px(sy0), px(sy1)));
     st.addVertexBuffer(nvrhi::VertexBufferBinding().setBuffer(ring).setSlot(0));
@@ -1596,9 +1724,36 @@ void present(uint32_t xfb, float rx, float ry, float rw, float rh, const char* p
         write_png(png, ww, wh, px.data());
     }
 
+    {
+        static auto last = std::chrono::steady_clock::now(), since = last;
+        static double longest = 0;
+        auto now = std::chrono::steady_clock::now();
+        longest = std::max(longest, std::chrono::duration<double, std::milli>(now - last).count());
+        last = now;
+        if (now - since > std::chrono::seconds(5)) {
+            if (mk.progs || mk.pipes || longest > 100 || draws_skipped)
+                rt_log("vulkan: last 5 s: %d programs made (%.0f ms), %d pipelines asked for (%.0f ms waited or made), %llu draws "
+                       "skipped for them; slowest program %.0f ms; longest frame %.0f ms",
+                       mk.progs, mk.prog_ms, mk.pipes, mk.pipe_ms, (unsigned long long)draws_skipped, mk.worst_ms, longest);
+            draws_skipped = 0;
+            pipe_cache_save(false);
+            mk = MakeStats{};
+            longest = 0;
+            since = now;
+        }
+    }
     uint32_t f = sw.frame % 2;
     if (frame_done[f]) dev->waitEventQuery(frame_done[f]);     // at most two frames on the GPU
-    if (minimized) {                                           // no swapchain image: the frame is drawn, not shown
+    uint32_t idx = 0;
+    vk::Result r = vk::Result::eSuccess;
+    // a present never waits long for an image (5 ms): a compositor or a GPU shared with other work that
+    // holds them makes this frame drawn but not shown, rather than the game wait
+    if (!minimized) r = vdev.acquireNextImageKHR(sw.chain, 5000000, sw.acquired[f], nullptr, &idx);
+    if (r == vk::Result::eTimeout || r == vk::Result::eNotReady) {
+        static uint64_t dropped = 0;
+        if (++dropped % 100 == 1) rt_log("vulkan: no swapchain image within 5 ms: frame not shown (%llu so far)", (unsigned long long)dropped);
+    }
+    if (minimized || r == vk::Result::eTimeout || r == vk::Result::eNotReady) {   // drawn, not shown
         submit();
         if (!frame_done[f]) frame_done[f] = dev->createEventQuery();
         dev->resetEventQuery(frame_done[f]);
@@ -1607,8 +1762,6 @@ void present(uint32_t xfb, float rx, float ry, float rw, float rh, const char* p
         dev->runGarbageCollection();
         return;
     }
-    uint32_t idx = 0;
-    vk::Result r = vdev.acquireNextImageKHR(sw.chain, UINT64_MAX, sw.acquired[f], nullptr, &idx);
     if (r == vk::Result::eErrorOutOfDateKHR) { make_swapchain(); return; }
     draw_picture(sw.fbs[idx], src, rx, ry, rw, rh, sw.w, sw.h);
     cl->close();
@@ -1698,7 +1851,11 @@ void create_device() {
     dd.numInstanceExtensions = iext.size();
     dd.deviceExtensions = dext;
     dd.numDeviceExtensions = 1;
+    pipe_cache_load();
+    dd.pipelineCacheData = pipe_cache_initial.data();
+    dd.pipelineCacheSize = pipe_cache_initial.size();
     dev = nvrhi::vulkan::createDevice(dd);
+    pipe_workers_start();
     if (!dev) rt_die("vulkan: NVRHI device creation failed");
 }
 
