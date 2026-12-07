@@ -211,10 +211,10 @@ starts a match; 345 s, GL, minimised (`WIIKIT_NOFOCUS=1`), guards on.  A run tha
 map by 110 s is killed and retried (an intermittent host GPU-watchdog recovery can leave the frontend
 on the wrong screen).  A pass is the map's `bg/<map>/` load, two `Averages have been reset` lines and
 no fatal guest read; `SWBF3_FIXLOG=1` records the guard hits.  Build the run overlay and the
-levelselect from the same pack upload: the newest Addon zips (2026-12-06 23:21) make bf1_end1's setup
-57,532 bytes, the older `swbf3pc_packs_v0.4.2` snapshot 57,528; a block from the older set against the
-newer overlay loads bf1_end1 and then reads NULL in `CTickingComponent_MoveBg::Serialise`.  That is an
-asset mismatch, not a map crash.  Two game bugs that stock data never reaches:
+levelselect from the same pack upload: the newest Addon zips in `SWBF3_mods/xbenjames` (2026-12-06
+23:21) make bf1_end1's setup 57,532 bytes, the older `swbf3pc_packs_v0.4.2` snapshot 57,528; use the
+former.  A block from the older set against the newer overlay loads bf1_end1 and then reads NULL in
+`CTickingComponent_MoveBg::Serialise`.  That is an asset mismatch, not a map crash.  Two game bugs that stock data never reaches:
 
 * **space_spawn_guard, 8009B850** (switch `8009B850`, helper on 801E028C). bf1_rhn2, bf1_kam1, bf2_pol1,
   bf2_dag1 and bf1_end1 all crashed with `guest read at 00000000`, lr 8009BBE4
@@ -240,14 +240,27 @@ asset mismatch, not a map crash.  Two game bugs that stock data never reaches:
 | bf1_rhn2 | pass, 15,977 frames | space 5 | attempt 1 stalled before the map load; retry passed |
 | bf2_dag1 | pass, 16,698 frames | space 5 | |
 | bf2_pol1 | pass, 13,443 frames | space 5 | attempt 1 stalled; retry passed |
-| bf1_tat1 | pass, 16,210 frames | team 5 | one host GPU-watchdog recovery mid-run, survived |
+| bf1_tat1 | pass, 16,210 frames | team 5 | one host GPU-watchdog recovery before the map load, survived |
 | bf2_fel1 | pass, 10,389 frames | — | attempt 1 stalled; retry passed |
 
-With `--override 80046B0C=off`, bf1_tat1 crashes at match start (`guest read at 0000019A`); the guarded
-run above passes.  bf2_pol1 also needs the route count-fit (commit `f0bb6bd`, in this build): without it
-a route chain reaches a node it cannot handle at `sub_802BCCCC+0x90`.  No log in the seven passing runs
-has a fatal guest read.  Logs: `run_xb/convmap_<map>/log_<n>.txt`, summary
-`run_xb/convmap_summary.txt`.
+In the earlier lane's A/B (commit `f0bb6bd`; no log kept in `run_xb`), `--override 80046B0C=off` crashed
+bf1_tat1 at match start (`guest read at 0000019A`); the guarded run above passes.  bf2_pol1 also needs the
+route count-fit (commit `f0bb6bd`, in this build): without it a route chain reaches a node it cannot
+handle at `sub_802BCCCC+0x90`.  No log in the seven passing runs has a fatal guest read.  Logs:
+`run_xb/convmap_<map>/log_<n>.txt`, summary `run_xb/convmap_summary.txt`; the mismatch evidence is
+`run_xb/convmap_old_end1/log_1.txt`, `log_2.txt` and `build.log`.
+
+The table is from the fixes build `606c2ac` (09:25); the `l4b-maps` merge `32089b9` compiles
+(`linkcheck`) but this pass was not re-run on it.  Reproduce one map from this worktree:
+
+```sh
+cd /c/Users/Support/Downloads/SWBF3_work/recomp_l4
+RUN=/c/Users/Support/Downloads/SWBF3_work/recomp_fixes/run_xb \
+EXE=/c/Users/Support/Downloads/SWBF3_work/recomp_fixes/build/cmake-gcc/wiiboot.exe \
+SYMBOLS=/c/Users/Support/Downloads/SWBF3_work/recomp_fixes/build/recomp/symbols.tsv \
+XB_PACKS=/c/Users/Support/Downloads/SWBF3_mods/xbenjames \
+tools/convmap.sh bf1_end1 345 2
+```
 
 ## Bot-probe follow-ups
 

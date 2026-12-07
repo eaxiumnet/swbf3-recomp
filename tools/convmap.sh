@@ -7,6 +7,7 @@
 # crashed wiiboot can keep parts.dat open, which makes a reused folder
 # corrupt on the next copy.
 #
+#   RUN=<run folder> EXE=<wiiboot.exe> SYMBOLS=<symbols.tsv> \
 #   XB_PACKS=<folder of Addon-*.zip> tools/convmap.sh <map> [secs] [attempts]
 #
 # The run folder's overlay must already hold the pack's files (a full
@@ -23,19 +24,21 @@
 # line), and the fixed-time input script then never reaches Instant Play.
 # Results: <run>/convmap_<map>/log_<attempt>.txt.
 #
-# RUN, EXE, DATA, SYMBOLS, OVERRIDES and XB_PACKS can be set in the environment.
+# RUN, EXE, SYMBOLS and XB_PACKS are required (their paths are lane-specific);
+# DATA and OVERRIDES have defaults.
 set -u
 MAP=${1:?usage: tools/convmap.sh <map> [secs] [attempts]}
 SECS=${2:-345}
 ATTEMPTS=${3:-2}
 STALL=${STALL:-110}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-RUN=${RUN:-$REPO/../SWBF3_work/recomp/run}
-EXE=${EXE:-$REPO/build/cmake-gcc/wiiboot.exe}
-SYMBOLS=${SYMBOLS:-$REPO/build/recomp/symbols.tsv}
+RUN=${RUN:?set RUN to the run folder}
+EXE=${EXE:?set EXE to wiiboot.exe}
+SYMBOLS=${SYMBOLS:?set SYMBOLS to symbols.tsv}
 OVERRIDES=${OVERRIDES:-$REPO/config/overrides.txt}
 DATA=${DATA:-/c/Games/SWBF3_0112/DATA}
 : "${XB_PACKS:?set XB_PACKS to the folder holding the Addon-*.zip files of the map pack}"
+[ -d "$RUN" ] || { echo "convmap: RUN is not a directory: $RUN"; exit 1; }
 OUT=$RUN/convmap_$MAP
 P="@-0.95,-0.95"          # the pointer parked off the menus
 H="@-0.27,-0.42"          # Hoth in the Instant Action planet list (tools/bench.sh)
@@ -46,6 +49,10 @@ t=100
 while [ "$t" -le "$SECS" ]; do SCRIPT="$SCRIPT;$t:A$P:0.2"; t=$((t + 10)); done
 export SWBF3_SCRIPT="$SCRIPT"
 mkdir -p "$OUT"
+LOCK=$RUN/.convmap.lock
+mkdir "$LOCK" 2>/dev/null ||
+    { echo "convmap: another run holds $LOCK (remove it only if no wiiboot is running)"; exit 1; }
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 { ls "$RUN/extract/overlay/files/assets/bf/terrain_wi_v44/bg/$MAP" >/dev/null 2>&1 ||
   ls "$RUN/extract/overlay/files/assets/bf/ob_wi_v194/bg/$MAP" >/dev/null 2>&1; } ||
     { echo "convmap: $MAP's files are not in $RUN/extract/overlay (build the mod fully first)"; exit 1; }
@@ -57,8 +64,8 @@ cp "$OUT/levelselect/data/bf/levelselect.res" "$RUN/extract/overlay/files/data/b
 cd "$RUN" || exit 1
 attempt=1
 while [ "$attempt" -le "$ATTEMPTS" ]; do
-    NB=$RUN/nand_convmap_${MAP}_$$
-    rm -rf "$NB"
+    NB=$RUN/nand_convmap_${MAP}_$$_$attempt
+    rm -rf "$NB" || { echo "convmap: cannot remove $NB"; exit 1; }
     cp -a "$RUN/nand_clean" "$NB" || { echo "convmap: cannot copy $RUN/nand_clean"; exit 1; }
     LOG=$OUT/log_$attempt.txt
     "$EXE" extract --nand "$NB" --fonts fonts --keys "$REPO/config/keys.txt" \
