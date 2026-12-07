@@ -25,3 +25,6 @@ MIXInit                      # A1: its table is sized for the voice count
 80468248   # inputHW_PollControllers: wraps the poll for those
 8046AF8C   # inputHW_MotionQueryB: Nunchuk rolls from PC actions
 803AAE2C   # inputButtonPressed: SWBF3_INPUTLOG
+# gameplay fixes from the 0.4.3 backlog (docs/fixes.md); each is switched in config/overrides.txt
+803871C8   # 4x4 point transform: ai_flying_sidestep (only at two call sites in 8004A2B4)
+800DEC24   # effect spawn by name (mgr, name, ...) -> handle: SWBF3_FXLOG (the W1 check, docs/fixes.md)

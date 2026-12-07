@@ -96,11 +96,54 @@ Implemented, with a switch (`config/overrides.txt`, `--override ADDR=off`):
   a GC match (no scripted GC walk yet); only that the override installs (`override 800889BC ... on`).
 
 Not implemented; what was found:
-* **W1 grenade glow.** On the Wii the blink is not spawned in `CreateStims` (800EF5B8): that function
-  only steps the blink cycle (`sub_8029ED4C`) and sets the glow colour on the effect handle held at
-  projectile+0x64 (`sub_800F3FF4`). The handle is created elsewhere (the projectile's setup, via
-  `sub_800DEC24`) and the release call is still unidentified, so no override yet.
-* Choke, jump-stab, pilot sidestep/pull-up/lead, hero limit, story fixes, flame, sprint, AI set: not started.
+* **W2 ai_flying_sidestep, 803871C8** (switch `803871C8`). `flying_vehicle_avoidance_mgr::vf11`
+  (8004A2B4) puts a pilot's side-step way through `sub_803871C8` with the ship's matrix. That
+  function is a 4x4 transform of a *point*: it loads the vector with w = 1, so the matrix's
+  translation (the ship's position, M+0x30) is always added. Three calls:
+  * 8004A470 (retry: line test toward the next way) and 8004A544 (retry: the steering target,
+    entry+0x10 = ship pos + 50 x way) use the result as a **direction**, so the way comes out as
+    "ship position + way" and the target lands about 50 x the ship's position away, far off the map.
+  * 8004A60C (the first dodge) uses it as a **point**: the vector is the side offset, the result is
+    line-tested from the ship's position (stack 0xC, a copy of M+0x30) and then pushed forward along
+    the ship's axis. That one is correct and is left alone (the brief said all three; the code says two).
+
+  The override wraps `803871C8` and, only when the return address is 8004A474 or 8004A548,
+  subtracts M+0x30..0x38 from the result (rotation only). Our override slots catch direct `bl`
+  calls as well as indirect ones (`f_803871C8` dispatches to the hook), so the return-address check
+  is what keeps the many other callers untouched.
+
+  A/B, Instant Action Conquest, Hoth and Tatooine (`SWBF3_FIXLOG=1` logs the game's value, then ours):
+  * on: `retry at 8004A470: the game's way 3115 1186 -1323` -> `ship at 3115 1185 -1323, way 0.00 1.00 0.00`
+    (Tatooine); Hoth the same with the ship at 316 927 269. The game's "way" is the ship's position
+    plus a unit vector, ours the unit vector. First dodges: thousands per match, their targets 0-11 m
+    from the ship (Hoth) (`target N m from the ship (a point: kept)`).
+  * off (`--override 803871C8=off`): no fix lines, the game's values stand.
+  * Stability, Hoth, 480 s each: fix on 2 of 4 ran to the end, fix off 2 of 3. All three crashes (two
+    on, one off) are the same: a null effect template in `CExplosionMgr::NewExplosion` (802E0E48 ->
+    `sub_800F66F8`, an explosion whose effect index has no template), so not this override; open.
+    Tatooine once hit a guest write in `CAnimTree::Load` during a player spawn (fix on), not seen again.
+
+* **W1 grenade glow: not reproduced on the Wii code, no override.** projectile+0x64 is not an
+  effect handle: `CTickingComponent_Projectile` setup stores `sub_803D1F8C(prop model)` there, a
+  pointer into the model's glow slots (model+0xB8, 0x108 each). `CreateStims` (800EF5B8) only steps
+  the blink (`sub_8029ED4C`) and sets that glow's colour (`sub_800F3FF4` -> `sub_803D2018/2170`); it
+  spawns nothing. The particle `aw_bombblink01` exists on the disc (`particle_wi_v1/particles/bfx_cs_ferroda/`)
+  but nothing spawned it by name in three Conquest matches where bots threw thermal detonators
+  (`SWBF3_FXLOG=1` logs every effect spawned through `sub_800DEC24` with its caller; `gren_thermal`
+  explosions appear, `aw_bombblink01` never). For reference, the game's own effect release is
+  `sub_803D53A8(handle)` (as `CForceChokeComponentBF::SetInactive` uses it); it checks the handle's
+  serial, so a stale handle is harmless.
+* **W4 ai_pilot_lead: not reproduced, no override.** The lead is `sub_80044F18(weapon, target, out)`,
+  called from `CBFAIPilotState::AttackTick` at 8003BCCC: it iterates aim = target pos + target vel x
+  t, t = dist / (speed x height multipliers). A probe on Hoth logged the weapon component's speed
+  (+0x28) as **800** m/s (+0x20 0.8, +0x24 2000) for every pilot, not 10000, so the lead is real there.
+  Space or other ship classes were not checked.
+* **W14 Dantooine guide: mod `mods/50-dantooine-guide`.** 9 words of
+  `omv_v10/scripts/dantooine/story/dantooine_guide.omv` (big-endian, at 0x10 + 4 x index) so that the
+  script deletes `obj3Trig` whether the lead villager lives or not. `build.py` refuses any file that
+  is not the shipped one (size 3000, CRC-32 FE64DC8F, every old word). The bytecode was not decoded;
+  checked only by the byte diff (12 bytes in 9 words), not in game (the mission is not scripted).
+* Choke, jump-stab, pull-up, hero limit, other story fixes, flame, sprint, AI set: not done (below).
 
 ## Bot-probe follow-ups
 

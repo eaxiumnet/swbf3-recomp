@@ -16,7 +16,9 @@
 #include <cstdio>
 
 namespace {
-PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result;
+PPCFunc o_path_to_entry, o_reloc, o_read, o_hang, o_route_copy, o_scoreboard, o_setlabel, o_gc_result, o_point_xform, o_fx_spawn;
+float ldf32(uint32_t a) { uint32_t u = ld32(a); float f; std::memcpy(&f, &u, 4); return f; }
+void stf32(uint32_t a, float f) { uint32_t u; std::memcpy(&u, &f, 4); st32(a, u); }
 std::string guest_str(uint32_t a) { std::string s; for (char ch; (ch = (char)ld8(a)); ++a) s += ch; return s; }
 
 
@@ -421,6 +423,48 @@ void install() {
         uint32_t mgr = c.r[3], moved = ld32(mgr + 0x17C);
         o_gc_result(c);
         if (moved < 2) st32(mgr + 0x17C, 1 - moved);
+    });
+
+    // SWBF3_FXLOG=1: effects spawned by name (sub_800DEC24: r3 manager, r4 name; returns the handle),
+    // each name's first spawn with its caller, then the totals every 2000 spawns.
+    if (std::getenv("SWBF3_FXLOG"))
+        o_fx_spawn = rt_override(0x800DEC24, "effect spawn by name (log)", [](PPCContext& c) {
+            static std::map<std::string, int> n;
+            static int total = 0;
+            std::string name = c.r[4] ? guest_str(c.r[4]) : "?";
+            uint32_t lr = c.lr;
+            o_fx_spawn(c);
+            if (n[name]++ == 0) rt_log("fx: first %s from %08X -> %08X", name.c_str(), lr - 4, c.r[3]);
+            if (++total % 2000 == 0) {
+                std::string s;
+                for (auto& [k, v] : n) s += " " + k + "=" + std::to_string(v);
+                rt_log("fx: %d spawns:%s", total, s.c_str());
+            }
+        });
+
+    // docs/fixes.md W2 ai_flying_sidestep. flying_vehicle_avoidance_mgr::vf11 (8004A2B4) turns a
+    // pilot's retry side-step way into world space with 803871C8, a 4x4 point transform (out = M x
+    // (v, 1): it adds the ship's position, M+0x30). At 8004A470 and 8004A544 the result is used as
+    // a direction (ship pos + 50 x it), so the dodge aims at about 50 x the ship's position. Those
+    // two calls get the rotation only. The third call (8004A60C) wants a point and is left alone.
+    o_point_xform = rt_override(0x803871C8, "4x4 point transform (ai_flying_sidestep at 8004A470/8004A544)", [](PPCContext& c) {
+        uint32_t out = c.r[3], m = c.r[4], lr = c.lr;
+        o_point_xform(c);
+        if (lr == 0x8004A610 && std::getenv("SWBF3_FIXLOG")) {   // the first dodge (a point; left as it is)
+            static int k = 0;
+            float d = std::hypot(ldf32(out) - ldf32(m + 0x30), ldf32(out + 4) - ldf32(m + 0x34), ldf32(out + 8) - ldf32(m + 0x38));
+            if (k++ % 200 == 0) rt_log("fix: sidestep first dodge #%d, target %.0f m from the ship (a point: kept)", k, d);
+        }
+        if (lr != 0x8004A474 && lr != 0x8004A548) return;
+        if (std::getenv("SWBF3_FIXLOG")) {
+            static int k = 0;
+            if (k++ < 20) rt_log("fix: sidestep retry at %08X: the game's way %.0f %.0f %.0f", lr - 4, ldf32(out), ldf32(out + 4), ldf32(out + 8));
+        }
+        for (int i = 0; i < 3; ++i) stf32(out + 4 * i, ldf32(out + 4 * i) - ldf32(m + 0x30 + 4 * i));
+        static int n = 0;
+        if (std::getenv("SWBF3_FIXLOG") && n++ < 20)
+            rt_log("fix: sidestep way at %08X: ship at %.0f %.0f %.0f, way %.2f %.2f %.2f", lr - 4, ldf32(m + 0x30), ldf32(m + 0x34),
+                   ldf32(m + 0x38), ldf32(out), ldf32(out + 4), ldf32(out + 8));
     });
 }
 RtGameLayer layer("swbf3", install);
